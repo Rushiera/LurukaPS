@@ -2,17 +2,17 @@
     "schema_version": 1,
     "mode": "local-base-outfit-client-gacha-portrait",
     "source": {
-        "table_version": "3403586",
+        "table_version": "35102512",
         "table_hashes": {
-            "gacha_pool": "9e7572378dafeaa310f05342327cfc2f36bb5515f9959ed74bb1c9ef4b45b149",
-            "hero_clothing": "2d88df3c89062f273f0d66123180c0f059d8dafac7a166e3e1e9f27ad43cf26b",
-            "soulessence": "785ddb60c3e6f87e3ea210b3f068d3aa94d9c8632f2b92a6295e3d4c67363971"
+            "gacha_pool": "99a22615b8475505ec7be3d3b9034d5befa9058f0a2b1c11087d400867cd24d0",
+            "hero_clothing": "3db41a072ba303414bdbbb3c7fd73ac413d6e7b4d09e88eb6a77ab6c0f789609",
+            "soulessence": "d7ef9c1fe5286cb15b60c691fa88495a0a21bc6eda622668c5b7db0e7c8993c1"
         },
         "asset_package": "default_package",
-        "asset_version": "3403586",
+        "asset_version": "35102512",
         "client_version": "1.0.0",
         "manifest_sha256": "1d23ea3db10e2a92d7d810acf25c2d7bee9e7f204f76bcb9b03053846e9f60d3",
-        "vstring_sha256": "720996dfa07cc9a70fb03931d746b9da7bdadde3351afd20d2b90e001740420d"
+        "vstring_sha256": "870751621aa4a96a7e07edf5db5aa2b524b34701e2d0570ca25aa8cdf97c2192"
     },
     "note": "Current client base-outfit portraits; not a claim to reproduce official HTTP CDN crops or layout.",
     "images": [

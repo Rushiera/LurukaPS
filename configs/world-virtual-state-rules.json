@@ -2,7 +2,7 @@
     "version": 1,
     "source": {
         "clientVersion": "1.0.0",
-        "packageVersion": "3403586",
+        "packageVersion": "35102512",
         "vstringSha256": "720996dfa07cc9a70fb03931d746b9da7bdadde3351afd20d2b90e001740420d",
         "scope": "verified-prefab-virtual-state-packing-not-switch-condition-authority"
     },

@@ -17,7 +17,7 @@ test('current break artifacts register their nested package sources before start
         const changed = breakWarnings()
         assert.equal(changed.length, 6, 'each artifact retains both independently observed source packages')
         for (const row of changed) {
-            assert.equal(row.actual.package, '3403586')
+            assert.equal(row.actual.package, '35102512')
             assert.equal(row.event, 'source-version-differs')
             assert.equal(row.action, 'continue-with-structural-validation')
         }
@@ -40,7 +40,7 @@ test('nested source diagnostics retain changed and missing inputs and deduplicat
         inputs = {
             changed: { packageVersion: '99999992' },
             missing: undefined,
-            matching: { packageVersion: '3403586' },
+            matching: { packageVersion: '35102512' },
         }
     configureSourceDiagnostics(config, logger)
     try {

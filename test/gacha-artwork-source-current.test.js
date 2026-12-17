@@ -21,8 +21,8 @@ test('current1.0 UP detail URLs serve every verified current portrait without a 
         urls = art.urls('http://current-artwork.test:20001/'),
         hash = (bytes) => createHash('sha256').update(bytes).digest('hex')
     assert.equal(images.source.client_version, '1.0.0')
-    assert.equal(images.source.table_version, '3403586')
-    assert.equal(images.source.asset_version, '3403586')
+    assert.equal(images.source.table_version, '35102512')
+    assert.equal(images.source.asset_version, '35102512')
     assert.equal(images.source.manifest_sha256, '1d23ea3db10e2a92d7d810acf25c2d7bee9e7f204f76bcb9b03053846e9f60d3')
     for (const name of ['hero_clothing', 'soulessence', 'gacha_pool'])
         assert.equal(images.source.table_hashes[name], hash(fs.readFileSync(path.join(t.dir, name + '.json'))))

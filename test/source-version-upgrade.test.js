@@ -69,7 +69,8 @@ test('build labels are advisory and unrelated catalogue additions keep existing 
             () => starterProfileMode({ starterProfile: { schemaVersion: 2, mode: 'normal', clientVersion: '9.8.7' } }),
             (e) => e.code === ErrorCode.GameConfig,
         )
-        assert.equal(currentHeroAvailable(upgraded, { conf_id: 104001 }), false)
+        // 35102512 hero 表新增 104001（源千代）→ 不再是缺失行
+        assert.equal(currentHeroAvailable(upgraded, { conf_id: 104001 }), true)
         assert.equal(currentTaskAvailable(upgraded, 214002), false)
         assert.equal(currentTaskAvailable(upgraded, 106001), true)
         assert.throws(

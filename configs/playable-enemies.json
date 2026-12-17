@@ -1,10 +1,10 @@
 {
-  "version": "3403586",
+  "version": "35102512",
   "clientVersion": "1.0.0",
   "provenance": {
     "manifestSha256": "1d23ea3db10e2a92d7d810acf25c2d7bee9e7f204f76bcb9b03053846e9f60d3",
-    "vstringSha256": "720996dfa07cc9a70fb03931d746b9da7bdadde3351afd20d2b90e001740420d",
-    "playableTableSha256": "50b2a83b99ec65622e8c728a529b33024f3a8f7f646e8bb64dc67618f0b3d767",
+    "vstringSha256": "870751621aa4a96a7e07edf5db5aa2b524b34701e2d0570ca25aa8cdf97c2192",
+    "playableTableSha256": "9a747fb94caa315aba7a2971d7dad7f63b1d81f1c918b3f3b2325fe10bcead5f",
     "enemyGroupTableSha256": "bc91245ed99b92a5b7116fa3106b2788ff3e4dd05c3469d5e1b4352fedf06142",
     "enemyPackTableSha256": "5feb50b06ef052d7279caddce2a8ca0a3562970b68c056216b26248482a45e1c",
     "groupSource": "Exact manifest/container-selected PlayableConfig local DynamicsPropertySetting.enemyGroupId;current external world_enemy_group.enemyList",
