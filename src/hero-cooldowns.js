@@ -4,8 +4,10 @@ import { activeFormationManager, temporaryHeroes, temporaryPets } from './trial-
 import { arenaSkillLogic } from './kibo-arena-attributes.js'
 import { sceneModePayload } from './scene-mode.js'
 import { boundedSet } from './combat-state.js'
+import { replaceCooldown } from './dirty-rows.js'
 import { ErrorCode } from './error-codes.js'
 import { ensure } from './handlers/common.js'
+import { petView } from './roster-draft.js'
 
 const object = (v) => v && typeof v === 'object' && !Array.isArray(v)
 const uint = (n) => Number.isSafeInteger(n) && n >= 0
@@ -103,8 +105,8 @@ function recordCooldown(c, guid, request) {
         return false
     }
     const saved = ledger(c) ?? { version: 1, actors: {} },
-        skills = { ...saved.actors[guid] },
-        previous = skills[skill.skill_id]
+        base = saved.actors[guid],
+        previous = base?.[skill.skill_id]
     if (previous && BigInt(row(previous).begin_time) >= BigInt(begin)) return false
     const next = {
         skill_id: skill.skill_id,
@@ -128,7 +130,8 @@ function recordCooldown(c, guid, request) {
         next.charge_count = skill.segment
         next.charge_max = logic.coolDownCount
     }
-    boundedSet(skills, skill.skill_id, next, 128)
+    const skills = previous ? replaceCooldown(base, skill.skill_id, next) : { ...base }
+    if (!previous) boundedSet(skills, skill.skill_id, next, 128)
     const actors = { ...saved.actors }
     boundedSet(actors, guid, skills, 64)
     c.state.combat.heroCooldowns = { ...saved, actors }
@@ -205,7 +208,7 @@ function publishCooldowns(c, readyActors) {
     const manager = activeFormationManager(c.state),
         group = manager?.groups.find((g) => g.id === manager.cur_group),
         known = new Map([...c.state.player.heros_info.heros, ...temporaryHeroes(c.state)].map((h) => [h.guid, h])),
-        pets = new Map([...c.state.pets, ...temporaryPets(c.state)].map((pet) => [pet.guid, pet])),
+        pets = new Map([...petView(c.state), ...temporaryPets(c.state)].map((pet) => [pet.guid, pet])),
         shift = saved.paused_at_ms === undefined ? 0n : BigInt(Math.max(0, nowMs - saved.paused_at_ms))
     const pending = { ...saved.pending_charges }
     let count = 0

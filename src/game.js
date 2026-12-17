@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util'
 import { refreshRandomHabitats } from './world-random-habitats.js'
 import { refreshWorldEnemyRespawns } from './world-enemy-respawn.js'
 import { worldEnemyRespawnDue } from './world-enemy-respawn-state.js'
@@ -17,6 +18,7 @@ import {
     forkCombatEnergyState,
 } from './combat-energy.js'
 import { friendlyPetLifeDue, settleFriendlyPetLife } from './friendly-pet-life.js'
+import { petView } from './roster-draft.js'
 import { advanceBulletSourceScope } from './bullet-source-scope.js'
 import { materialCampaignClockSnapshot } from './material-campaign-clock.js'
 import { crisisRevision, crisisDungeonSnapshot } from './crisis-dungeons.js'
@@ -29,9 +31,24 @@ import { currentCaptureResult } from './pet-capture-scope.js'
 import { recoverOrphanCultPresentation } from './cult-presentation-recovery.js'
 import { repairEmptyCampaignRuntime } from './campaign-runtime.js'
 import { serverBreakDue, tickServerBreaks } from './combat-break.js'
-import { forkCombatJournal } from './damage-journal.js'
+import { forkCombatJournal, combatHeader, carryDamageJournal, sharesDamageJournal } from './damage-journal.js'
+import { reuseVerifiedCollections } from './entity-layout.js'
+import {
+    changedRows,
+    trackedRows,
+    registerBagView,
+    readBag,
+    forkAchievementSources,
+    markAchievementSource,
+    achievementSourcesDue,
+} from './dirty-rows.js'
 import { rebaseHistoricalWorldObjects } from './saved-world-objects.js'
-import { refreshWorldDailyCollections, worldDailyCollectionsDue } from './world-daily-collections.js'
+import { readDraftField } from './query-draft.js'
+import {
+    prepareWorldDailyCollections,
+    worldDailyCollectionsDue,
+    refreshWorldDailyCollections,
+} from './world-daily-collections.js'
 import { publishWorldBossDaily } from './world-boss-daily.js'
 import { refreshWorldBossRespawns } from './world-boss-respawn.js'
 import { worldBossRespawnDue } from './world-boss-respawn-state.js'
@@ -117,23 +134,14 @@ import { registerWorldDifficulty } from './handlers/world-difficulty.js'
 import { worldDifficultySnapshot } from './world-difficulty.js'
 import { registerAchievements } from './handlers/achievements.js'
 import { registerJourney } from './handlers/journey.js'
-import {
-    journeySnapshot,
-    observeJourney,
-    notifyJourney,
-    notifyJourneySystemUnlock,
-    notifyWorldBossJourney,
-    notifyCrisisJourney,
-} from './journey.js'
+import { journeySnapshot, observeJourney, notifyJourney, notifyJourneySystemUnlock } from './journey.js'
 import {
     achievementSnapshot,
     notifyAchievements,
     notifyConditionAchievements,
-    notifyWorldBossAchievements,
     notifyCultRankAchievements,
-    notifyCrisisAchievements,
-    notifyNpcWeatherAchievements,
 } from './achievements.js'
+import { battleProgress, battleNoticeChanged, publishBattleProgress } from './battle-progress.js'
 import { withCultRankSource } from './cult-rank-context.js'
 import { recordLoginDay } from './login-day-progress.js'
 import { recordActivityLoginDays } from './activity-login-days.js'
@@ -146,14 +154,14 @@ import { ensureAbyssScene } from './abyss-scene.js'
 import { recoverRetiredAbyssRun } from './abyss-source-recovery.js'
 import { abyssTimeoutDue, expireAbyssTimeout } from './abyss-battle.js'
 import { installAbyssFormation, abyssDungeonInfo, abyssActorInfo } from './abyss-run.js'
-import { homeExchangeDue, prepareHomeExchange, homeExchangeLoginData } from './home-exchange.js'
+import { homeExchangeDue, prepareHomeExchange, homeExchangeLoginData, exchangeClock } from './home-exchange.js'
+import { homeTimersSleeping, scheduleHomeTimers } from './home-deadlines.js'
 import { ensureReputations, reputationSnapshot } from './reputation.js'
 import { materialDungeonSnapshot, materialCampaignSnapshot } from './material-dungeons.js'
 import { prepareWeeklyQuota, weeklyDungeonSnapshot, weeklyQuotaDue } from './weekly-dungeons.js'
 import { prepareCropOutcomes } from './crop-rewards.js'
 import { reconcileHomeStage } from './home-stage.js'
-import { npcArenaTickDue, forkNpcArenaRuntime, tickNpcArena } from './npc-kibo-service.js'
-import { arenaCorpseDeadline } from './npc-kibo-corpses.js'
+import { arenaWallDeadline, npcArenaTickDue, forkNpcArenaRuntime, tickNpcArena } from './npc-kibo-service.js'
 import { secondsToArenaMs } from './npc-kibo-time.js'
 import { arenaFeverInfo } from './npc-kibo-stage-buffs.js'
 import { npcArenaStatistics } from './npc-kibo-statistics.js'
@@ -259,7 +267,7 @@ import {
 } from './handlers/playable-lifecycle.js'
 import { registerPetSkill } from './handlers/pet-skill.js'
 import { registerRoulette, roulettePayload } from './handlers/roulette.js'
-import { upgradeInventory } from './inventory.js'
+import { upgradeInventory, inventoryBefore, inventoryChanged } from './inventory.js'
 import { registerMonthly, monthlyPayload } from './monthly-card.js'
 import { registerPlayableSaves } from './handlers/playable-saves.js'
 import { registerLocalPayments } from './handlers/local-payments.js'
@@ -299,6 +307,7 @@ import { registerSceneShowcase } from './handlers/scene-showcase.js'
 import { registerWorldObjects, reconcileWorldCollectionFinalDrops } from './handlers/world-objects.js'
 import { registerWorldObjectAoi } from './handlers/world-object-aoi.js'
 import { resetWorldObjectAoiSession } from './world-object-aoi.js'
+import { sceneObservation, recordEntryWork } from './scene-observation.js'
 import { monsterSceneChangeUpdates } from './monster-scene-change.js'
 import { registerTransform } from './handlers/transform.js'
 import { registerWorldCombat } from './handlers/world-combat.js'
@@ -463,6 +472,24 @@ const deferredMessages = new Set([
     'CSProtoWorldEventTrigger',
     'CSProtoWorldEcologyStep',
 ])
+// These handlers can run task actions or settle progression in the same
+// transaction. Only a trace preference is independent of node execution.
+const durableProgress = new Set([
+    ...[...deferredTaskProgress].filter((name) => name !== 'CSProtoTaskClientTrace'),
+    'CSProtoPlayableStart',
+    'CSProtoWorldEventTrigger',
+    'CSProtoWorldEcologyStep',
+])
+function taskProgressChanged(draft, base) {
+    return (
+        draft.world.map_id !== base.world.map_id ||
+        // The first movement on the destination map only closes an existing
+        // transition. The transfer itself was durable before the client moved.
+        (draft.world.scene_transition && draft.world.scene_transition !== base.world.scene_transition) ||
+        (draft.taskEvents !== base.taskEvents && !isDeepStrictEqual(draft.taskEvents, base.taskEvents)) ||
+        (draft.tasks !== base.tasks && !isDeepStrictEqual(draft.tasks, base.tasks))
+    )
+}
 // These client deltas have replies, but must not reset the relation graph or
 // use ordinary request persistence while combat is running.
 const fastCombatReplies = new Set([
@@ -497,29 +524,236 @@ const fastCombatTelemetry = new Set([
     'CSProtoPerfectDefense',
 ])
 const combatJournals = ['breakDamageElements', 'serverBreakHurtReceipts']
-function forkWithoutPets(base) {
+const noticeCollections = [
+    'taskAfterReceipts',
+    'taskFinishReceipts',
+    'taskEvents',
+    'taskSceneReceipts',
+    'taskDeliveries',
+    'petCatchPreviews',
+    'storyWatches',
+    'petHandbook',
+    'worldObjects',
+    'playableEnemies',
+    'combatEnemyPresentations',
+]
+const noticeAssets = ['sbag_infos', 'soulessence_infos']
+function lazyCopy(target, key, value) {
+    function install(next) {
+        Object.defineProperty(target, key, { value: next, enumerable: true, writable: true, configurable: true })
+        return next
+    }
+    Object.defineProperty(target, key, {
+        get: () => install(structuredClone(value)),
+        set: install,
+        configurable: true,
+        enumerable: true,
+    })
+}
+function forkWithoutPets(base, lazy = false) {
     const { pets, ...other } = base
+    // Solo notices observe achievements through the row editor. Keep the
+    // published entries and their dirty ancestry, but never share the ledger.
+    const entries = lazy && trackedRows(base.achievements?.entries) ? base.achievements.entries : null
+    if (entries) other.achievements = { ...base.achievements, entries: undefined }
+    if (lazy) {
+        for (const key of noticeCollections) if (Object.hasOwn(other, key)) other[key] = undefined
+        other.player = { ...base.player }
+        for (const key of noticeAssets) if (Object.hasOwn(other.player, key)) other.player[key] = undefined
+    }
     // Like pets, these journals detach on first write (combat-break.js).
     // Leave placeholders only for existing fields to preserve key order.
     const combat = other.combat,
-        shareJournals = combat?.breakDamageElements || combat?.serverBreakHurtReceipts
-    if (shareJournals) {
-        other.combat = { ...combat }
-        for (const key of combatJournals) if (Object.hasOwn(combat, key)) other.combat[key] = undefined
+        shareJournals = combat && (Object.hasOwn(combat, 'breakDamageElements') || combat.serverBreakHurtReceipts)
+    const shareSpecs = lazy && combat?.energySpecs && Object.isFrozen(combat.energySpecs)
+    const effects = lazy && combat?.elements
+    if (shareJournals || shareSpecs || effects) {
+        other.combat = combatHeader(combat)
+        if (effects) other.combat.elements = undefined
+        if (shareSpecs) other.combat.energySpecs = undefined
+        if (shareJournals)
+            for (const key of combatJournals) if (Object.hasOwn(combat, key)) other.combat[key] = undefined
     }
     const draft = deserialize(serialize(other))
-    if (shareJournals) for (const key of combatJournals) if (Object.hasOwn(combat, key)) draft.combat[key] = combat[key]
+    if (entries) draft.achievements.entries = entries
+    // Removal and owner changes inspect effects and need an isolated draft.
+    // Ordinary summon creation and control switches usually never read them.
+    if (effects) lazyCopy(draft.combat, 'elements', effects)
+    if (shareSpecs) draft.combat.energySpecs = combat.energySpecs
+    if (shareJournals) {
+        if (Object.hasOwn(combat, 'breakDamageElements')) carryDamageJournal(combat, draft.combat)
+        if (Object.hasOwn(combat, 'serverBreakHurtReceipts'))
+            draft.combat.serverBreakHurtReceipts = combat.serverBreakHurtReceipts
+    }
     return { ...draft, pets }
 }
-function forkMovement(base) {
-    return { ...base, world: { ...base.world, pos: { ...base.world.pos } } }
+// Keep the ordinary observers. Only in-flight solo telemetry and unfinished
+// achievement counters can wait for the existing combat flush.
+const summonRuntimeKeys = [
+    'summons',
+    'summonRequests',
+    'summonSession',
+    'skills',
+    'entities',
+    'bullets',
+    'elements',
+    'hatred',
+    'energyNaturalRemainders',
+    'energyRemainders',
+    'energyLocalTimeMs',
+    'energyLocalRunning',
+    'energyUpdatedAtMs',
+    'energyUpdatedAt',
+    'energyRecoverActive',
+    'energyActorKey',
+    'energyModel',
+    'energySpecs',
+    'petSp',
+]
+function persistCombatNotice(draft, base, summon = false, lazy = false) {
+    if (lazy) {
+        // Install untouched fields before the existing durable-change check.
+        // A read has already detached its own draft. A deletion stays deleted.
+        if (draft.combat && Object.getOwnPropertyDescriptor(draft.combat, 'elements')?.get)
+            draft.combat.elements = base.combat.elements
+        for (const key of noticeCollections)
+            if (Object.getOwnPropertyDescriptor(draft, key)?.get) draft[key] = base[key]
+        for (const key of noticeAssets)
+            if (Object.getOwnPropertyDescriptor(draft.player, key)?.get) draft.player[key] = base.player[key]
+    }
+    const before = base.achievements?.entries,
+        after = draft.achievements?.entries
+    if (before && after && before !== after) {
+        const changed = changedRows(before, after)
+        for (const id of changed ?? Object.keys(after)) {
+            if (!Object.hasOwn(after, id)) return true
+            const entry = after[id]
+            if (
+                (entry.finishTime || entry.claimed || before[id]?.finishTime || before[id]?.claimed) &&
+                !isDeepStrictEqual(entry, before[id])
+            )
+                return true
+        }
+        if (!changed) for (const id of Object.keys(before)) if (!Object.hasOwn(after, id)) return true
+    }
+    const expected = { ...base }
+    let actual = draft
+    if (lazy && base.combat && draft.combat && sharesDamageJournal(base.combat, draft.combat)) {
+        expected.combat = combatHeader(base.combat)
+        actual = { ...draft, combat: combatHeader(draft.combat) }
+    }
+    if (!summon) expected.world = { ...base.world, control_ready: draft.world.control_ready }
+    if (summon && draft.combat && base.combat) {
+        if (expected.combat === base.combat) expected.combat = { ...base.combat }
+        for (const key of summonRuntimeKeys)
+            if (Object.hasOwn(draft.combat, key)) expected.combat[key] = draft.combat[key]
+    }
+    if (before && after) expected.achievements = { ...base.achievements, entries: after }
+    if (!isDeepStrictEqual(actual, expected)) return true
+    if (lazy) {
+        // The comparison above covers all these roots. Reuse only the
+        // immutable originals, never a mutable previous transaction draft.
+        for (const key of noticeCollections) if (base[key] && Object.isFrozen(base[key])) draft[key] = base[key]
+        reuseVerifiedCollections(draft, base)
+        for (const key of noticeAssets)
+            if (base.player[key] && Object.isFrozen(base.player[key])) draft.player[key] = base.player[key]
+    }
+    return false
 }
-function forkBattleReport(base) {
+function forkCombatNotice(base, lazy = false) {
+    const draft = forkWithoutPets(base, lazy)
+    if (lazy) {
+        for (const key of noticeCollections) if (Object.hasOwn(base, key)) lazyCopy(draft, key, base[key])
+        for (const key of noticeAssets)
+            if (Object.hasOwn(base.player, key)) lazyCopy(draft.player, key, base.player[key])
+        registerBagView(draft.player, base.player.sbag_infos)
+        forkAchievementSources(base, draft)
+    }
+    draft.pets = structuredClone(base.pets)
+    return draft
+}
+function forkMovement(base, request) {
+    const draft = { ...base, world: { ...base.world, pos: { ...base.world.pos } } }
+    // Attribute readiness may consume a charge notice before movement is validated.
+    if (request.attribute_list?.infos?.length && base.combat?.heroCooldowns?.pending_charges)
+        draft.combat = forkCombatJournal(base.combat, true)
+    return draft
+}
+// StateUpdate replaces these roots when it also publishes a cooldown,
+// consumes a task signal, advances arena state or expires a medicine.
+function movementOnly(state, base) {
+    const w = state.world,
+        old = base.world
+    return (
+        state.combat === base.combat &&
+        state.medicine === base.medicine &&
+        state.tasks === base.tasks &&
+        state.taskEvents === base.taskEvents &&
+        state.taskRangeSignals === base.taskRangeSignals &&
+        w.scene_transition === old.scene_transition &&
+        w.eventRuntime === old.eventRuntime &&
+        w.map_id === old.map_id &&
+        old.pos &&
+        Object.keys(old.pos).length === 3 &&
+        Number.isSafeInteger(old.pos.x) &&
+        Number.isSafeInteger(old.pos.y) &&
+        Number.isSafeInteger(old.pos.z)
+    )
+}
+// Only cache validation of immutable v5 modules. A changed GUID allocator
+// or a mutable replacement always runs the original repairs.
+const validatedSouls = new WeakSet()
+const assetsBefore = new WeakMap()
+function prepareWorldAppearance(context) {
+    refreshWorldBossRespawns(context, { force: true })
+    refreshRandomHabitats(context, { before: true })
+    refreshWorldEnemyRespawns(context, { force: true })
+}
+// Published lists keep their pre-handler identities. Mutable legacy lists
+// still need a snapshot before a handler can splice or change a row.
+function priorIds(rows = [], field = 'guid') {
+    const read = () => rows.map((row) => row[field])
+    let ids = Object.isFrozen(rows) ? undefined : read()
+    return () => (ids ??= read())
+}
+// Writers replace these ledgers. A private whole-player draft (e.g. mail)
+// can also replace an unchanged ledger, so verify only on identity change.
+function ledgerChanged(previous, current) {
+    return previous !== current && JSON.stringify(previous) !== JSON.stringify(current)
+}
+function forkV5Report(base) {
+    const state = forkBattleReport(base, true)
+    const player = state.player
+    const original = base.player
+    assetsBefore.set(state, { player: original, events: base.taskEvents })
+    if (!Object.isFrozen(base.taskEvents)) lazyCopy(state, 'taskEvents', base.taskEvents)
+    for (const key of noticeAssets) lazyCopy(player, key, original[key])
+    return forkAchievementSources(base, state)
+}
+function prepareBattleAssets(state, original) {
+    const { sbag_infos: bag, soulessence_infos: souls } = original
+    if (!validatedSouls.has(souls)) {
+        repairSoulEssenceStars(state)
+        if (Object.isFrozen(souls) && isDeepStrictEqual(souls, state.player.soulessence_infos))
+            validatedSouls.add(souls)
+    }
+    upgradeInventory(state, Object.getOwnPropertyDescriptor(state.player, 'sbag_infos')?.get ? bag.items : undefined)
+}
+function assetChanged(player, key, original) {
+    const before = original[key]
+    const d = Object.getOwnPropertyDescriptor(player, key)
+    if (d?.get || isDeepStrictEqual(before, player[key])) {
+        player[key] = before
+        return false
+    }
+    return JSON.stringify(before) !== JSON.stringify(player[key])
+}
+function forkBattleReport(base, lazy = false) {
     const player = base.player,
         combat = base.combat
-            ? Object.assign(forkCombatJournal(base.combat), {
+            ? Object.assign(forkCombatJournal(base.combat, false, lazy), {
                   entities: { ...base.combat.entities },
-                  elements: { ...base.combat.elements },
+                  ...(lazy ? {} : { elements: { ...base.combat.elements } }),
                   bullets: { ...base.combat.bullets },
                   petSp: { ...base.combat.petSp },
                   energyRemainders: { ...base.combat.energyRemainders },
@@ -533,12 +767,12 @@ function forkBattleReport(base) {
             ...player,
             basic_info: structuredClone(player.basic_info),
             attr_infos: structuredClone(player.attr_infos),
-            sbag_infos: structuredClone(player.sbag_infos),
-            soulessence_infos: structuredClone(player.soulessence_infos),
+            sbag_infos: lazy ? player.sbag_infos : structuredClone(player.sbag_infos),
+            soulessence_infos: lazy ? player.soulessence_infos : structuredClone(player.soulessence_infos),
             heros_info: { ...player.heros_info, battle_infos: structuredClone(player.heros_info.battle_infos) },
         },
-        tasks: structuredClone(base.tasks),
-        taskEvents: structuredClone(base.taskEvents),
+        tasks: lazy && Object.isFrozen(base.tasks) ? base.tasks : structuredClone(base.tasks),
+        taskEvents: lazy ? base.taskEvents : structuredClone(base.taskEvents),
         ...(base.entrust?.run
             ? {
                   entrust: { ...base.entrust, records: { ...base.entrust.records }, run: { ...base.entrust.run } },
@@ -561,7 +795,7 @@ function forkBattleReport(base) {
 }
 function forkFastCombat(base, name, request) {
     if (name === 'CSProtoReportSKillVector3') return { ...base, world: { ...base.world } }
-    const battle = base.combat ? { ...base.combat } : undefined,
+    const battle = base.combat ? forkCombatJournal(base.combat, true) : undefined,
         state = { ...base, ...(battle ? { combat: battle } : {}) }
     if (name === 'CSProtoRescueObj') {
         const targets = new Set((request.rescue_infos ?? []).map((row) => String(row.tar_uuid ?? '0')))
@@ -1011,7 +1245,7 @@ export class Game {
     clearSoloCampaignMembers(c) {
         // A solo scene's9567 also fills the client's global IsInMultiTeam map.
         // Never blank the roster of a real persisted lobby/party.
-        if (this.legacyMatchTeams.roomFor(c.id) || this.teamV2.roomFor(c.id)) return false
+        if (this.legacyMatchTeams.membership(c.id) || this.teamV2.roomFor(c.id)) return false
         c.pushBefore('CSProtoMultiCampaignBaseInfoSync', {
             dungeon_id: 0,
             dungeon_scene_id: 0,
@@ -1064,6 +1298,20 @@ export class Game {
             ...meta,
         }
     }
+    appendWorldCalendar(context, packet, before) {
+        const plan = prepareWorldDailyCollections(context)
+        if (!plan) return false
+        for (const { value, fullScene } of plan.messages) {
+            if (fullScene) context.pushBefore('CSProtoWorldMapSync', value)
+            else {
+                const p = packet('CSProtoWorldMapSync', value)
+                if (p) before.push(p)
+                const mode = sceneModePayload(context.tables, context.state)
+                if (mode) before.push(this.packet('CSProtoSceneModeChange', mode))
+            }
+        }
+        return plan.changed
+    }
     appendJourneySystemUnlock(packets, context, ids) {
         notifyJourneySystemUnlock(
             {
@@ -1114,15 +1362,29 @@ export class Game {
             session.npcArenaWakeMs = 0
         }
     }
-    dispatch(session, frame) {
+    canOverlapFlush(session, id) {
+        const name = this.protocol.byId.get(id)?.name
+        if (name === 'CSProtoPing' || name === 'CSProtoHeartbeat') return true
+        if (!session.entered || this.teamV2.runs.routingVersion.get(session.id)?.run_id) return false
+        if (this.store.layoutVersion === 5 && durableProgress.has(name)) return false
+        if (this.store.requiresDrain(session.id) || this.store.deferredFull(session.id)) return false
+        return deferredMessages.has(name) || fastCombatTelemetry.has(name) || fastCombatReplies.has(name)
+    }
+    dispatch(session, frame, commitOwner) {
         return withCultRankSource(this.activities.cultRankReader, () =>
-            withPetAcquisitionRequest(() => withCurrencySpendingRequest(() => this.dispatchRequest(session, frame))),
+            withPetAcquisitionRequest(() =>
+                withCurrencySpendingRequest(() => this.dispatchRequest(session, frame, commitOwner)),
+            ),
         )
     }
-    dispatchRequest(session, frame) {
-        const packets = withGmBattleSession(this.tables, session, () => this.dispatchRaw(session, frame))
-        session.combatEnergyWakeMs = 0
+    dispatchRequest(session, frame, commitOwner) {
+        const packets = withGmBattleSession(this.tables, session, () => this.dispatchRaw(session, frame, commitOwner))
+        if (packets?.then) return packets.then((result) => this.finishDispatch(session, frame, result))
+        return this.finishDispatch(session, frame, packets)
+    }
+    finishDispatch(session, frame, packets) {
         const entry = this.protocol.byId.get(frame.id)
+        if (entry?.name !== 'CSProtoPing' && entry?.name !== 'CSProtoHeartbeat') session.combatEnergyWakeMs = 0
         if (session.entered && ['CSProtoEnterGame', 'CSProtoRenterGame'].includes(entry?.name))
             this.abyssTickOwners.set(session.id, session)
         if (!this.syncOptimization) return packets
@@ -1133,7 +1395,7 @@ export class Game {
             : undefined
         return optimizeSyncPackets(this.protocol, session, packets, entry?.name, taskId)
     }
-    dispatchRaw(session, frame) {
+    dispatchRaw(session, frame, commitOwner) {
         const e = this.protocol.byId.get(frame.id)
         const now = this.clock(),
             arenaNowMs = this.arenaTime(now)
@@ -1174,11 +1436,15 @@ export class Game {
             }
             ensure(!session.entered, 'Already entered game')
             ensure(!session.openId || session.openId === r.open_id, 'Account switch requires reconnect')
-            const a = this.store.login(r.open_id, (id, openId) => {
-                const state = seedPlayer(this.tables, id, openId, { mode: this.newAccountStarterProfile })
-                initializeFreshStoryClearProofState(state)
-                return state
-            })
+            const a = this.store.login(
+                r.open_id,
+                (id, openId) => {
+                    const state = seedPlayer(this.tables, id, openId, { mode: this.newAccountStarterProfile })
+                    initializeFreshStoryClearProofState(state)
+                    return state
+                },
+                { identityOnly: true },
+            )
             session.id = a.id
             session.openId = r.open_id
             session.token = session.token || randomBytes(24).toString('hex')
@@ -1186,7 +1452,8 @@ export class Game {
                 session.entered = false
                 return [reply({ open_id: r.open_id, pid: a.id, guid: a.id, server_token: session.token })]
             }
-            const packets = this.store.transact(session.id, e.id, (state, transaction) => {
+            let resumeArena = false
+            const enter = (state, transaction) => {
                 requireProductionWorkModel(state, this.productionWorkPolicy)
                 enterHeroFoodSession(state, now, session.token)
                 restoreWorldTimeProjection(state)
@@ -1419,7 +1686,7 @@ export class Game {
                     !state.abyssRun
                 )
                     this.clearSoloCampaignMembers(entryContext)
-                return this.teamV2.runs.withSessionEntry(entryContext, () => [
+                const entryPackets = this.teamV2.runs.withSessionEntry(entryContext, () => [
                     ...this.loginPackets(state, session, r, frame, e.id),
                     ...battle,
                     this.packet('SCProtoMedicineInfo', medicineCooldownPayload(state, now)),
@@ -1428,10 +1695,15 @@ export class Game {
                     ),
                     ...entryPushes,
                 ])
-            })
+                resumeArena = !!state.multiCampaign?.arena_status
+                return entryPackets
+            }
+            const packets = this.store.transact(session.id, e.id, enter, { managedRows: true })
             session.entered = true
-            const activeState = this.store.load(session.id).state,
-                campaign = activeState.multiCampaign
+            recordEntryWork(this, session, now)
+            // Only arena or room restoration needs another detached save.
+            const activeState = resumeArena ? this.store.load(session.id).state : undefined,
+                campaign = activeState?.multiCampaign
             const team = this.legacyMatchTeams.loginSnapshot(session.id, activeState)
             if (team) packets.push(this.packet('CSProtoMatchTeamDataSync', team))
             if (campaign?.arena_status) {
@@ -1704,15 +1976,15 @@ export class Game {
             return [reply(response)]
         }
         if (clientAIReports.has(e.name)) {
-            session.aiControl = invokeResourceHandler(
-                handler,
-                {
-                    id: session.id,
-                    tables: this.tables,
-                    state: this.store.load(session.id).state,
-                    aiControl: session.aiControl,
-                },
-                r,
+            session.aiControl = this.store.read(
+                session.id,
+                (state) =>
+                    invokeResourceHandler(
+                        handler,
+                        { id: session.id, tables: this.tables, state, aiControl: session.aiControl },
+                        r,
+                    ),
+                { cacheKey: session },
             )
             return []
         }
@@ -1876,6 +2148,7 @@ export class Game {
                         }
                     }
                     if (petLifeEvent) settleFriendlyPetLife(context)
+                    if ((state.petRevision ?? 0) !== petRevision) markAchievementSource(state, 'pet-roster')
                     syncMedicineExpiry(context)
                     const cleanup = personalBuffFrames(takeMedicineCleanupPayload(state)).map((value) =>
                         this.packet('CSProtoWorldBuffSync', value),
@@ -1888,36 +2161,57 @@ export class Game {
                     ]
                 },
                 mountActionPersistence({
+                    commitOwner,
                     defer: !atomicSharedTelemetry,
+                    movementOnly: e.name === 'CSProtoStateUpdate' ? movementOnly : undefined,
                     skipUnchanged: atomicSharedTelemetry,
                     persistWhen:
-                        e.name === 'CSProtoSkillStart'
-                            ? (draft, base) =>
-                                  (draft.petSkillWindowProgress?.noticeRevision ?? 0) !==
-                                      (base.petSkillWindowProgress?.noticeRevision ?? 0) ||
-                                  (draft.characterSkillUseProgress?.noticeRevision ?? 0) !==
-                                      (base.characterSkillUseProgress?.noticeRevision ?? 0) ||
-                                  (draft.cathbelleReleaseProgress?.noticeRevision ?? 0) !==
-                                      (base.cathbelleReleaseProgress?.noticeRevision ?? 0)
-                            : e.name === 'CSProtoCreateBullet'
+                        this.store.layoutVersion === 5 && e.name === 'CSProtoStateUpdate'
+                            ? taskProgressChanged
+                            : e.name === 'CSProtoSkillStart'
                               ? (draft, base) =>
-                                    (draft.mittySpawnProgress?.noticeRevision ?? 0) !==
-                                    (base.mittySpawnProgress?.noticeRevision ?? 0)
-                              : e.name === 'CSProtoPerfectDefense'
+                                    (draft.petSkillWindowProgress?.noticeRevision ?? 0) !==
+                                        (base.petSkillWindowProgress?.noticeRevision ?? 0) ||
+                                    (draft.characterSkillUseProgress?.noticeRevision ?? 0) !==
+                                        (base.characterSkillUseProgress?.noticeRevision ?? 0) ||
+                                    (draft.cathbelleReleaseProgress?.noticeRevision ?? 0) !==
+                                        (base.cathbelleReleaseProgress?.noticeRevision ?? 0)
+                              : e.name === 'CSProtoCreateBullet'
                                 ? (draft, base) =>
-                                      (draft.parryProgress?.milestoneRevision ?? 0) !==
-                                      (base.parryProgress?.milestoneRevision ?? 0)
-                                : ['CSProtoObjHatredIncSync', 'CSProtoPlayerHatredIncSync'].includes(e.name)
+                                      (draft.mittySpawnProgress?.noticeRevision ?? 0) !==
+                                      (base.mittySpawnProgress?.noticeRevision ?? 0)
+                                : e.name === 'CSProtoPerfectDefense'
                                   ? (draft, base) =>
-                                        (draft.petCombatSpeciesProgress?.revision ?? 0) !==
-                                        (base.petCombatSpeciesProgress?.revision ?? 0)
-                                  : undefined,
+                                        (draft.parryProgress?.milestoneRevision ?? 0) !==
+                                        (base.parryProgress?.milestoneRevision ?? 0)
+                                  : ['CSProtoObjHatredIncSync', 'CSProtoPlayerHatredIncSync'].includes(e.name)
+                                    ? (draft, base) =>
+                                          (draft.petCombatSpeciesProgress?.revision ?? 0) !==
+                                          (base.petCombatSpeciesProgress?.revision ?? 0)
+                                    : undefined,
                     fork: (base) =>
-                        ['CSProtoStateUpdate', 'CSProtoWorldMapPlayerPlayerAction'].includes(e.name)
-                            ? forkMovement(base)
-                            : forkFastCombat(base, e.name, r),
+                        forkAchievementSources(
+                            base,
+                            ['CSProtoStateUpdate', 'CSProtoWorldMapPlayerPlayerAction'].includes(e.name)
+                                ? forkMovement(base, r)
+                                : forkFastCombat(base, e.name, r),
+                        ),
                 }),
             )
+        const creating = e.name === 'CSProtoTryCreateWorldObj'
+        const presence = creating || e.name === 'CSProtoTryDeleteWorldObj'
+        const ecology = e.name === 'CSProtoWorldEcologyReset'
+        const sceneLoaded = e.name === 'CSProtoMapLoadFinish'
+        const observation = presence || ecology ? sceneObservation(this, session, now, arenaNowMs, presence) : undefined
+        const summonNotice = e.name === 'CSProtoCreateSummon' || e.name === 'CSProtoRemoveSummon'
+        const pendingSolo =
+            (summonNotice || e.name === 'CSProtoSwitchGroupControlEnd') && this.store.pending.get(session.id)?.state
+        const combatNotice =
+            !!pendingSolo &&
+            !pendingSolo.sharedTeamRun &&
+            !pendingSolo.combat?.npcDuel &&
+            !this.teamV2.runs.routingVersion.get(session.id)?.run_id &&
+            !this.store.commitHook
         const battleTeamRead =
             e.name === 'CSProtoBattleInfoReduce' && deferredMessages.has(e.name)
                 ? this.teamV2.readBattleRouting(session.id)
@@ -1928,24 +2222,8 @@ export class Game {
             (state, transaction) => {
                 repairEmptyCampaignRuntime(state)
                 const battleReport = e.name === 'CSProtoBattleInfoReduce'
-                // Ordinary observers also touch production. Reuse the loaded
-                // draft even after failed EnterGame. Only a missing model and
-                // absent ledger need an orphan-epoch scan; existing ledgers use
-                // a constant-time envelope check. Combat/movement stay outside.
-                if (!battleReport)
-                    requireProductionWorkModel(state, this.productionWorkPolicy, !this.productionWorkPolicy)
-                const saddlesBefore = JSON.stringify(state.mountSaddles)
-                const ownedSaddlesBefore = [...ownedMountSaddles(this.tables, state)]
-                const booksBefore = JSON.stringify(state.readingBooks ?? {})
-                const basicBefore = JSON.stringify(state.player.basic_info),
-                    attrsBefore = JSON.stringify(state.player.attr_infos)
-                // Repair a stale level-derived link power before pet validators
-                // consume it; the existing attribute delta publishes the change.
-                syncLinkPower(this.tables, state)
-                const essenceBefore = JSON.stringify(state.player.soulessence_infos)
-                repairSoulEssenceStars(state)
-                const bagBefore = JSON.stringify(state.player.sbag_infos)
-                upgradeInventory(state)
+                const homeRevision = state.homeRevision || 0
+                const petRevision = state.petRevision || 0
                 const statePacket = (name, value, meta = {}) => {
                     if (name === 'CSProtoOnlineModeChange' && this.protocol.retiredNames.has(name)) {
                         const mode = sceneModePayload(this.tables, state, { multiplayer: [2, 4].includes(value.mode) })
@@ -2015,53 +2293,6 @@ export class Game {
                         }
                     }
                 }
-                const petIdsBefore = state.pets.map((p) => p.guid)
-                const eggIdsBefore = (state.petEggs || []).map((e) => e.guid)
-                const ornamentIdsBefore = (state.ornaments || []).map((entry) => entry.guid)
-                const petRevision = state.petRevision || 0
-                const petSkinRevision = state.petSkinRevision ?? 0
-                const vehicleRevision = state.vehicleRevision ?? 0
-                const worldPointRewardRevision = state.worldPointRewardRevision ?? 0
-                const explorationKillRevision = state.explorationKillRevision ?? 0
-                const worldBossKillRevision = state.worldBossKillProgress?.revision ?? 0
-                const worldBossNoDamageRevision = state.worldBossNoDamageProgress?.revision ?? 0
-                const beforeCrisisRevision = crisisRevision(state)
-                const beforeNpcWeatherRevision = state.npcDuelWeatherProgress?.revision ?? 0
-                const beforeCultRankRevision = state.cultRankRevision ?? 0
-                const beforeHeroDefeatRevision = state.heroDefeatProgress?.revision ?? 0
-                const beforePetDefeatRevision = state.petDefeatProgress?.revision ?? 0
-                const beforeHeroSkillKillRevision = state.heroSkillKillProgress?.revision ?? 0
-                const beforeBossBreakKillRevision = state.bossBreakKillProgress?.revision ?? 0
-                const beforeBossLowHpRevision = state.bossLowHpProgress?.revision ?? 0
-                const beforeDamageNoticeRevision = state.playerDamageProgress?.noticeRevision ?? 0
-                const beforeCharacterSummonNoticeRevision = state.characterSummonDamageProgress?.noticeRevision ?? 0
-                const beforeLumiNoticeRevision = state.lumiDamageProgress?.noticeRevision ?? 0
-                const beforeXiangziSummonNoticeRevision = state.xiangziSummonDamageProgress?.noticeRevision ?? 0
-                const beforeCharacterHealNoticeRevision = state.characterHealProgress?.noticeRevision ?? 0
-                const beforeTeraraHealNoticeRevision = state.teraraHealProgress?.noticeRevision ?? 0
-                const beforeXiaoyuBuffNoticeRevision = state.xiaoyuBuffProgress?.noticeRevision ?? 0
-                const beforeNonoBreakNoticeRevision = state.nonoBreakProgress?.noticeRevision ?? 0
-                const beforePengpengHitNoticeRevision = state.pengpengHitProgress?.noticeRevision ?? 0
-                const beforeMetsaPickupNoticeRevision = state.metsaPickupProgress?.noticeRevision ?? 0
-                const beforeFaridahPursuitNoticeRevision = state.faridahPursuitProgress?.noticeRevision ?? 0
-                const beforeLilyGuardNoticeRevision = state.lilyGuardProgress?.noticeRevision ?? 0
-                const beforeMapleSecondNoticeRevision = state.mapleSecondStageProgress?.noticeRevision ?? 0
-                const beforeOverlimitNoticeRevision = state.overlimitDamageProgress?.noticeRevision ?? 0
-                const beforeDamagePeakNoticeRevision = state.playerDamagePeakProgress?.noticeRevision ?? 0
-                const beforeWeeklyRecords = state.weeklyDungeonRecords
-                const appearanceRevision = state.appearanceRevision ?? 0
-                const handbookBonusesBefore = state.petHandbookBonuses
-                const petViewBefore = battleReport ? null : hiddenTaskPetGuids(this.tables, state).join(',')
-                const playerLevelBefore = state.player.basic_info.lv
-                const taskItemRevision = state.taskItemRevision ?? 0
-                const homeBuildIdsBefore = (state.home?.builds || []).map((b) => b.guid)
-                const homeWishIdsBefore = (state.home?.wishlist || []).map((x) => x.uid)
-                const homeRevision = state.homeRevision || 0
-                const workTaskRevision = state.taskWorkFoodWitnessRevision ?? 0
-                const eggRevision = state.eggRevision || 0
-                const ornamentRevision = state.ornamentRevision || 0
-                const cardRevision = state.playerCardRevision || 0
-                const reputationRevision = state.reputationRevision ?? 0
                 const before = []
                 const pushes = []
                 const context = {
@@ -2123,9 +2354,81 @@ export class Game {
                 bindCurrencySpendingContext(context)
                 context.clearSoloCampaignMembers = () => this.clearSoloCampaignMembers(context)
                 context.resetSoloArenaLobby = () => this.resetSoloArenaLobby(context)
+                if (transaction?.observed) {
+                    // World visibility and actor admission can change even in
+                    // the same second. Always run those parts in wire order.
+                    if (creating) prepareWorldAppearance(context)
+                    const response = invokeResourceHandler(handler, context, r)
+                    publishWorldBossDaily(context)
+                    refreshWorldBossRespawns(context)
+                    this.teamV2.observe(context, battleTeamRead)
+                    refreshRandomHabitats(context)
+                    refreshWorldEnemyRespawns(context, { checkBlocked: true })
+                    return [...before, reply(response || {}), ...pushes]
+                }
+                // Ordinary observers also touch production. Reuse the loaded
+                // draft even after failed EnterGame. Only a missing model and
+                // absent ledger need an orphan-epoch scan; existing ledgers use
+                // a constant-time envelope check. Combat/movement stay outside.
+                if (!battleReport)
+                    requireProductionWorkModel(state, this.productionWorkPolicy, !this.productionWorkPolicy)
+                const snapshot = assetsBefore.get(state)
+                const original = snapshot?.player
+                const saddlesBefore = battleReport ? null : readDraftField(state, 'mountSaddles')
+                const ownedSaddlesBefore = battleReport
+                    ? null
+                    : (saddlesBefore ?? ownedMountSaddles(this.tables, state))
+                const booksBefore = readDraftField(state, 'readingBooks')
+                const basicBefore = JSON.stringify(state.player.basic_info),
+                    attrsBefore = JSON.stringify(state.player.attr_infos)
+                // Repair a stale level-derived link power before pet validators
+                // consume it; the existing attribute delta publishes the change.
+                syncLinkPower(this.tables, state)
+                let essenceBefore, borrowedSouls, bagBefore
+                if (original) prepareBattleAssets(state, original)
+                else {
+                    const souls = readDraftField(state.player, 'soulessence_infos')
+                    if (Object.isFrozen(souls) && Object.isFrozen(souls.soulessences)) {
+                        borrowedSouls = souls
+                        if (!validatedSouls.has(souls.soulessences)) {
+                            if (souls.soulessences.some((item) => item.advance === undefined || item.advance === 0))
+                                repairSoulEssenceStars(state)
+                            else validatedSouls.add(souls.soulessences)
+                        }
+                    } else {
+                        essenceBefore = JSON.stringify(souls)
+                        repairSoulEssenceStars(state)
+                    }
+                    const bag = readBag(state.player)
+                    bagBefore = inventoryBefore(bag)
+                    upgradeInventory(state, bag.items)
+                }
+                const petIdsBefore = priorIds(petView(state))
+                const eggIdsBefore = priorIds(readDraftField(state, 'petEggs') || [])
+                const ornamentIdsBefore = priorIds(readDraftField(state, 'ornaments') || [])
+                const petSkinRevision = state.petSkinRevision ?? 0
+                const vehicleRevision = state.vehicleRevision ?? 0
+                const worldPointRewardRevision = state.worldPointRewardRevision ?? 0
+                const explorationKillRevision = state.explorationKillRevision ?? 0
+                const progressBefore = battleReport ? battleProgress(state) : undefined
+                const appearanceRevision = state.appearanceRevision ?? 0
+                const handbookBonusesBefore = state.petHandbookBonuses
+                const petViewBefore = battleReport ? null : hiddenTaskPetGuids(this.tables, state).join(',')
+                const playerLevelBefore = state.player.basic_info.lv
+                const taskItemRevision = state.taskItemRevision ?? 0
+                const homeBuildIdsBefore = priorIds((state.home && readDraftField(state.home, 'builds')) || [])
+                const homeWishIdsBefore = priorIds((state.home && readDraftField(state.home, 'wishlist')) || [], 'uid')
+                const workTaskRevision = state.taskWorkFoodWitnessRevision ?? 0
+                const eggRevision = state.eggRevision || 0
+                const ornamentRevision = state.ornamentRevision || 0
+                const cardRevision = state.playerCardRevision || 0
+                const reputationRevision = state.reputationRevision ?? 0
+                const household = !battleReport && !observation?.householdReady
                 if (!battleReport) {
                     prepareStamina(this.tables, state, now)
                     preparePetHandbook(this.tables, state)
+                }
+                if (household) {
                     settleRanches(this.tables, state, now, this.rng)
                     settleCollections(this.tables, state, now, this.rng)
                     prepareHomeExchange(context, { historyNotice: e.name !== 'CSProtoCSHistoryReport' })
@@ -2149,7 +2452,7 @@ export class Game {
                 }
                 if (!battleReport) this.noviceTasks?.observe(state)
                 if (!battleReport) observeActiveSession(this.tables, state, now)
-                const activeCountersBefore = activeCounterSample(state)
+                const activeCountersBefore = battleReport ? null : activeCounterSample(state)
                 const repeatRosterBefore = battleReport ? null : repeatFormationBefore(this.tables, state)
                 if (
                     e.name === 'CSProtoMultiCampaignPlayerLoaded' ||
@@ -2160,14 +2463,12 @@ export class Game {
                 if (!battleReport) settleHeroFood(context)
                 if (!unchangedReadQueries.has(e.name)) settleFriendlyPetLife(context)
                 reconcileMedicine(context)
-                if (!battleReport) refreshPerennialWater(this.tables, state, now)
-                if (!battleReport) refreshDnaTrees(this.tables, state, now)
+                if (household) refreshPerennialWater(this.tables, state, now)
+                if (household) refreshDnaTrees(this.tables, state, now)
                 // Publish a calendar reset from a live context, including warm
                 // reconnects; login preparation must not consume it silently.
-                if (!battleReport) refreshWorldDailyCollections(context)
-                if (e.name === 'CSProtoTryCreateWorldObj') refreshWorldBossRespawns(context, { force: true })
-                if (e.name === 'CSProtoTryCreateWorldObj') refreshRandomHabitats(context, { before: true })
-                if (e.name === 'CSProtoTryCreateWorldObj') refreshWorldEnemyRespawns(context, { force: true })
+                const calendar = !battleReport && this.appendWorldCalendar(context, statePacket, before)
+                if (creating) prepareWorldAppearance(context)
                 if (!battleReport) observeMountNoFood(context)
                 if (!battleReport && state.homeEmptyWorkProgress?.nextAt)
                     refreshHomeWorkState(this.tables, state, now, session.token)
@@ -2184,8 +2485,8 @@ export class Game {
                 publishWorldBossDaily(context)
                 refreshWorldBossRespawns(context)
                 if (e.name === 'CSProtoMultiCampaignPlayerLoaded') session.petHandbookReportReady = true
-                if (!battleReport) refreshPerennialWater(this.tables, state, now)
-                if (!battleReport) refreshDnaTrees(this.tables, state, now)
+                if (household) refreshPerennialWater(this.tables, state, now)
+                if (household) refreshDnaTrees(this.tables, state, now)
                 if (!battleReport) reconcileCultTrialPreparation(context)
                 this.teamV2.observe(context, battleTeamRead)
                 if (e.name === 'CSProtoHomeTechnologyLevelUp') reconcileRanchTechnology(this.tables, state)
@@ -2203,10 +2504,17 @@ export class Game {
                 reconcileMedicine(context)
                 syncMedicineExpiry(context)
                 if (!battleReport) notifyEscBackground(context)
-                if (!battleReport) notifySocialWheel(context)
-                if (!battleReport) notifyPamiMail(context, e.name)
+                // Between Login and EnterGame the previous directory is still
+                // authoritative. Rebuild dependent views at the entry snapshot.
+                const pendingDirectory =
+                    session.entered === false &&
+                    state.systemUnlockProgress !== undefined &&
+                    state.systemUnlockProgress?.sourceHash !== this.systemUnlocks.model.hash
+                const notifySystems = !battleReport && !pendingDirectory
+                if (notifySystems) notifySocialWheel(context)
+                if (notifySystems) notifyPamiMail(context, e.name)
                 if (!battleReport) notifyNovicePack(context, e.name)
-                if (!battleReport) notifyJourney(context, e.name)
+                if (notifySystems) notifyJourney(context, e.name)
                 if (!battleReport) {
                     observeActiveCounters(context, activeCountersBefore)
                     observeRepeatStamina(context, activeCountersBefore)
@@ -2217,12 +2525,14 @@ export class Game {
                 if (!battleReport) this.noviceTasks?.notify(context)
                 if ((state.playerCardRevision || 0) !== cardRevision)
                     context.pushBefore('CSProtoStandPlatesBagInfo', playerCardSnapshot(this.tables, state))
-                if (!battleReport) {
+                if (household) {
                     if (this.productionWorkPolicy) context.reconcileProductionWork()
                     else if (retimeProduction(this.tables, state, now)) refreshProduction(state, now)
+                    retimeRanches(this.tables, state, now)
+                    retimeCollections(this.tables, state, now)
+                } else if (observation?.idleClock) {
+                    state.home.productionWork.settledAt = observation.idleClock
                 }
-                if (!battleReport) retimeRanches(this.tables, state, now)
-                if (!battleReport) retimeCollections(this.tables, state, now)
                 if (
                     !battleReport &&
                     ((state.homeRevision ?? 0) !== homeRevision || (state.petRevision ?? 0) !== petRevision)
@@ -2244,7 +2554,7 @@ export class Game {
                 )
                 if (visibleUpdates.length) context.push('CSProtoTaskSync', { tasks: visibleUpdates })
                 const levelChanged = state.player.basic_info.lv !== playerLevelBefore
-                const activityGuides = battleReport ? [] : this.activities.ensureGuideTasks(state, now)
+                const activityGuides = notifySystems ? this.activities.ensureGuideTasks(state, now) : []
                 const newTasks =
                     battleReport && !levelChanged
                         ? []
@@ -2276,6 +2586,8 @@ export class Game {
                     state.homeRevision = (state.homeRevision || 0) + 1
                 }
                 if (!battleReport && prepareTaskScenes(this.tables, state)) {
+                    markAchievementSource(state, 'pet-roster')
+                    markAchievementSource(state, 'hero-roster')
                     worldSync({ ...context, push: context.pushBefore })
                     syncBattle({ ...context, push: context.pushBefore })
                 }
@@ -2291,20 +2603,20 @@ export class Game {
                 refreshWorldEnemyRespawns(context, { checkBlocked: !battleReport })
                 const mountAcquisition =
                     !battleReport &&
-                    (JSON.stringify(state.mountSaddles) !== saddlesBefore ||
+                    (ledgerChanged(saddlesBefore, readDraftField(state, 'mountSaddles')) ||
                         ((state.petRevision ?? 0) !== petRevision &&
-                            state.pets.some((pet) => !petIdsBefore.includes(pet.guid))))
+                            petView(state).some((pet) => !petIdsBefore().includes(pet.guid))))
                 if (mountAcquisition) initializeFlightMount(this.tables, state)
                 const petExploration =
                     (state.petRevision ?? 0) !== petRevision ? observePetExploration(this.tables, state, now) : null
                 const reportRewardsChanged = !battleReport && settlePetHandbookReports(this.tables, state)
                 if (!battleReport) preparePetHandbook(this.tables, state)
-                if (!battleReport) notifyBattlePassTasks(context)
+                if (notifySystems) notifyBattlePassTasks(context)
                 // Survey reads the same settled acquisition fact as11020.
                 // Publish after settlement, including hatch/evolution/reward
                 // producers that are not named CatchPet or GMCommand.
                 if (
-                    !battleReport &&
+                    notifySystems &&
                     (reportRewardsChanged ||
                         /^(CSProtoTask|CSProtoGMCommand|CSProtoAddChat|CSProtoLvUp|CSProtoEnterEntrust|CSProtoQuitEntrust|CSProtoCatchPet|CSProtoProductFinish)/.test(
                             e.name,
@@ -2323,17 +2635,18 @@ export class Game {
                 // other pet revision, insertion, deletion or presentation change
                 // retains the original complete-bag and deletion contract.
                 const sourcePetSync = context.mutationSourcePetSync
+                const roster = petView(state)
                 const sourceOnlyPets =
                     sourcePetSync?.version === 1 &&
                     !sourcePetSync.disabled &&
                     sourcePetSync.beforeRevision === petRevision &&
                     sourcePetSync.expectedRevision === (state.petRevision || 0) &&
-                    petIdsBefore.length === state.pets.length &&
-                    petIdsBefore.every((id, index) => id === state.pets[index].guid) &&
+                    petIdsBefore().length === roster.length &&
+                    petIdsBefore().every((id, index) => id === roster[index].guid) &&
                     petViewBefore === hiddenTaskPetGuids(this.tables, state).join(',')
                 const notifiedPets = sourceOnlyPets
-                    ? state.pets.filter((pet) => sourcePetSync.guids.includes(pet.guid))
-                    : state.pets
+                    ? roster.filter((pet) => sourcePetSync.guids.includes(pet.guid))
+                    : roster
                 const petSync =
                     (state.petRevision || 0) !== petRevision ||
                     (!battleReport && petViewBefore !== hiddenTaskPetGuids(this.tables, state).join(','))
@@ -2345,7 +2658,7 @@ export class Game {
                                       record_pets: state.recordPets ?? [],
                                       pet_infos: {
                                           pets: notifiedPets,
-                                          guid: petIdsBefore.filter((id) => !state.pets.some((p) => p.guid === id)),
+                                          guid: petIdsBefore().filter((id) => !roster.some((p) => p.guid === id)),
                                       },
                                   }),
                               ),
@@ -2363,7 +2676,7 @@ export class Game {
                                   ...hatchCardSyncFields(this.tables, state),
                                   egg_infos: {
                                       eggs: state.petEggs || [],
-                                      guid: eggIdsBefore.filter(
+                                      guid: eggIdsBefore().filter(
                                           (id) => !(state.petEggs || []).some((e) => e.guid === id),
                                       ),
                                   },
@@ -2375,9 +2688,9 @@ export class Game {
                         ? [
                               this.packet('CSProtoUpdateOrnament', {
                                   ornaments: (state.ornaments || []).filter(
-                                      (entry) => !ornamentIdsBefore.includes(entry.guid),
+                                      (entry) => !ornamentIdsBefore().includes(entry.guid),
                                   ),
-                                  guid: ornamentIdsBefore.filter(
+                                  guid: ornamentIdsBefore().filter(
                                       (id) => !(state.ornaments || []).some((entry) => entry.guid === id),
                                   ),
                                   smelt_num: state.ornamentSmeltNum || 0,
@@ -2387,7 +2700,13 @@ export class Game {
                 reconcileHomeStage(this.tables, state)
                 if (!battleReport) finishStamina(this.tables, state, now)
                 if (!battleReport) observeMountNoFood(context)
-                if (!battleReport) notifyAchievements(context)
+                if (battleReport || combatNotice) {
+                    if (petSync.length) markAchievementSource(state, 'pet-roster')
+                    if ((state.homeRevision ?? 0) !== homeRevision) markAchievementSource(state, 'home-state')
+                    if ((state.ornamentRevision ?? 0) !== ornamentRevision) markAchievementSource(state, 'ornaments')
+                    if (updatedTasks.length || newTasks.length) markAchievementSource(state, 'completed-task-node')
+                }
+                if (!battleReport) notifyAchievements(context, [], combatNotice && this.store.layoutVersion === 5)
                 const collectionExploration =
                     (state.homeRevision || 0) !== homeRevision
                         ? observeCollectionExploration(this.tables, state, now)
@@ -2397,10 +2716,10 @@ export class Game {
                         ? [
                               this.packet('CSProtoHomeSync', {
                                   ...homePayload(this.tables, state),
-                                  del_builds: homeBuildIdsBefore.filter(
+                                  del_builds: homeBuildIdsBefore().filter(
                                       (id) => !state.home.builds.some((b) => b.guid === id),
                                   ),
-                                  del_wishlist: homeWishIdsBefore.filter(
+                                  del_wishlist: homeWishIdsBefore().filter(
                                       (id) => !state.home.wishlist.some((x) => x.uid === id),
                                   ),
                               }),
@@ -2409,10 +2728,25 @@ export class Game {
                 if (!battleReport && pruneItemShortcuts(state, now))
                     context.pushBefore('CSProtoShortcutDataSync', shortcutSnapshot(state, now))
                 const playerDelta = {}
-                if (JSON.stringify(state.player.sbag_infos) !== bagBefore)
+                if (snapshot) assetsBefore.delete(state)
+                if (original) {
+                    if (Object.getOwnPropertyDescriptor(state, 'taskEvents')?.get) state.taskEvents = snapshot.events
+                }
+                if (
+                    original
+                        ? assetChanged(state.player, 'sbag_infos', original)
+                        : inventoryChanged(bagBefore, readBag(state.player))
+                )
                     playerDelta.sbag_infos = state.player.sbag_infos
-                if (JSON.stringify(state.player.soulessence_infos) !== essenceBefore) {
-                    const previous = JSON.parse(essenceBefore).soulessences ?? []
+                if (
+                    original
+                        ? assetChanged(state.player, 'soulessence_infos', original)
+                        : (!borrowedSouls || borrowedSouls !== readDraftField(state.player, 'soulessence_infos')) &&
+                          JSON.stringify(state.player.soulessence_infos) !==
+                              (essenceBefore ?? JSON.stringify(borrowedSouls))
+                ) {
+                    const previous =
+                        (original?.soulessence_infos ?? borrowedSouls ?? JSON.parse(essenceBefore)).soulessences ?? []
                     const current = new Set(state.player.soulessence_infos.soulessences.map((item) => item.guid))
                     playerDelta.soulessence_infos = {
                         ...state.player.soulessence_infos,
@@ -2430,19 +2764,18 @@ export class Game {
                     ? [
                           this.packet('CSProtoRideMountInfo', {
                               ...mountPayload(this.tables, state),
-                              pet_2_ids: mountUnlockNotices(this.tables, state, petIdsBefore, ownedSaddlesBefore),
+                              pet_2_ids: mountUnlockNotices(this.tables, state, petIdsBefore(), ownedSaddlesBefore),
                           }),
                       ]
                     : []
-                const bookSync =
-                    JSON.stringify(state.readingBooks ?? {}) !== booksBefore
-                        ? [
-                              this.packet('CSProtoReadHandbookInfoSync', {
-                                  infos: Object.values(state.readingBooks ?? {}),
-                                  send_type: 1,
-                              }),
-                          ]
-                        : []
+                const bookSync = ledgerChanged(booksBefore, readDraftField(state, 'readingBooks'))
+                    ? [
+                          this.packet('CSProtoReadHandbookInfoSync', {
+                              infos: Object.values(state.readingBooks ?? {}),
+                              send_type: 1,
+                          }),
+                      ]
+                    : []
                 if (!battleReport) validateRepeatFormation(this.tables, state, repeatRosterBefore)
                 if (['CSProtoWorldCheckpointOpen', 'CSProtoWorldCheckpointClose'].includes(e.name))
                     context.push('CSProtoWorldCheckpointSync', checkpointSnapshot(state))
@@ -2452,153 +2785,7 @@ export class Game {
                     this.packet('CSProtoWorldBuffSync', value),
                 )
                 const systemPlan = state.systemUnlockProgress === undefined ? null : this.systemUnlocks.observe(state)
-                const worldKillProgressPackets = []
-                const defeatProgressPackets = []
-                const weeklyClearProgressPackets = []
-                // Weekly settlement replaces its receipt map copy-on-write.
-                // Ordinary hits keep that identity and do no achievement work.
-                if (battleReport && state.weeklyDungeonRecords !== beforeWeeklyRecords) {
-                    const push = (name, value) => weeklyClearProgressPackets.push(this.packet(name, value))
-                    notifyConditionAchievements({ ...context, push, pushBefore: push }, 'weekly-clears')
-                }
-                if (battleReport && (state.heroDefeatProgress?.revision ?? 0) !== beforeHeroDefeatRevision) {
-                    const push = (name, value) => defeatProgressPackets.push(this.packet(name, value))
-                    notifyConditionAchievements({ ...context, push, pushBefore: push }, 'hero-defeat')
-                }
-                if (battleReport && (state.petDefeatProgress?.revision ?? 0) !== beforePetDefeatRevision) {
-                    const push = (name, value) => defeatProgressPackets.push(this.packet(name, value))
-                    notifyConditionAchievements({ ...context, push, pushBefore: push }, 'pet-defeat')
-                }
-                if (battleReport && (state.bossBreakKillProgress?.revision ?? 0) !== beforeBossBreakKillRevision) {
-                    const push = (name, value) => defeatProgressPackets.push(this.packet(name, value))
-                    notifyConditionAchievements({ ...context, push, pushBefore: push }, 'boss-break-kill')
-                }
-                if (battleReport && (state.bossLowHpProgress?.revision ?? 0) !== beforeBossLowHpRevision) {
-                    const push = (name, value) => defeatProgressPackets.push(this.packet(name, value))
-                    notifyConditionAchievements({ ...context, push, pushBefore: push }, 'boss-low-hp')
-                }
-                if (battleReport && (state.heroSkillKillProgress?.revision ?? 0) !== beforeHeroSkillKillRevision) {
-                    const push = (name, value) => defeatProgressPackets.push(this.packet(name, value))
-                    notifyConditionAchievements({ ...context, push, pushBefore: push }, 'hero-skill-kill')
-                }
-                if (
-                    battleReport &&
-                    (state.overlimitDamageProgress?.noticeRevision ?? 0) !== beforeOverlimitNoticeRevision
-                ) {
-                    const push = (name, value) => defeatProgressPackets.push(this.packet(name, value))
-                    notifyConditionAchievements({ ...context, push, pushBefore: push }, 'overlimit-damage')
-                }
-                if (battleReport && (state.playerDamageProgress?.noticeRevision ?? 0) !== beforeDamageNoticeRevision) {
-                    const push = (name, value) => defeatProgressPackets.push(this.packet(name, value))
-                    notifyConditionAchievements({ ...context, push, pushBefore: push }, 'player-damage-total')
-                }
-                if (
-                    battleReport &&
-                    (state.characterSummonDamageProgress?.noticeRevision ?? 0) !== beforeCharacterSummonNoticeRevision
-                ) {
-                    const push = (name, value) => defeatProgressPackets.push(this.packet(name, value))
-                    notifyConditionAchievements({ ...context, push, pushBefore: push }, 'character-summon-damage')
-                }
-                if (battleReport && (state.lumiDamageProgress?.noticeRevision ?? 0) !== beforeLumiNoticeRevision) {
-                    const push = (name, value) => defeatProgressPackets.push(this.packet(name, value))
-                    notifyConditionAchievements({ ...context, push, pushBefore: push }, 'lumi-damage')
-                }
-                if (
-                    battleReport &&
-                    (state.xiangziSummonDamageProgress?.noticeRevision ?? 0) !== beforeXiangziSummonNoticeRevision
-                ) {
-                    const push = (name, value) => defeatProgressPackets.push(this.packet(name, value))
-                    notifyConditionAchievements({ ...context, push, pushBefore: push }, 'xiangzi-summon-damage')
-                }
-                if (
-                    battleReport &&
-                    (state.characterHealProgress?.noticeRevision ?? 0) !== beforeCharacterHealNoticeRevision
-                ) {
-                    const push = (name, value) => defeatProgressPackets.push(this.packet(name, value))
-                    notifyConditionAchievements({ ...context, push, pushBefore: push }, 'character-heal')
-                }
-                if (
-                    battleReport &&
-                    (state.teraraHealProgress?.noticeRevision ?? 0) !== beforeTeraraHealNoticeRevision
-                ) {
-                    const push = (name, value) => defeatProgressPackets.push(this.packet(name, value))
-                    notifyConditionAchievements({ ...context, push, pushBefore: push }, 'terara-heal')
-                }
-                if (
-                    battleReport &&
-                    (state.xiaoyuBuffProgress?.noticeRevision ?? 0) !== beforeXiaoyuBuffNoticeRevision
-                ) {
-                    const push = (name, value) => defeatProgressPackets.push(this.packet(name, value))
-                    notifyConditionAchievements({ ...context, push, pushBefore: push }, 'xiaoyu-buff')
-                }
-                if (battleReport && (state.nonoBreakProgress?.noticeRevision ?? 0) !== beforeNonoBreakNoticeRevision) {
-                    const push = (name, value) => defeatProgressPackets.push(this.packet(name, value))
-                    notifyConditionAchievements({ ...context, push, pushBefore: push }, 'nono-break')
-                }
-                if (
-                    battleReport &&
-                    (state.pengpengHitProgress?.noticeRevision ?? 0) !== beforePengpengHitNoticeRevision
-                ) {
-                    const push = (name, value) => defeatProgressPackets.push(this.packet(name, value))
-                    notifyConditionAchievements({ ...context, push, pushBefore: push }, 'pengpeng-hit')
-                }
-                if (
-                    battleReport &&
-                    (state.metsaPickupProgress?.noticeRevision ?? 0) !== beforeMetsaPickupNoticeRevision
-                ) {
-                    const push = (name, value) => defeatProgressPackets.push(this.packet(name, value))
-                    notifyConditionAchievements({ ...context, push, pushBefore: push }, 'metsa-pickup')
-                }
-                if (
-                    battleReport &&
-                    (state.faridahPursuitProgress?.noticeRevision ?? 0) !== beforeFaridahPursuitNoticeRevision
-                ) {
-                    const push = (name, value) => defeatProgressPackets.push(this.packet(name, value))
-                    notifyConditionAchievements({ ...context, push, pushBefore: push }, 'faridah-pursuit')
-                }
-                if (battleReport && (state.lilyGuardProgress?.noticeRevision ?? 0) !== beforeLilyGuardNoticeRevision) {
-                    const push = (name, value) => defeatProgressPackets.push(this.packet(name, value))
-                    notifyConditionAchievements({ ...context, push, pushBefore: push }, 'lily-guard')
-                }
-                if (
-                    battleReport &&
-                    (state.mapleSecondStageProgress?.noticeRevision ?? 0) !== beforeMapleSecondNoticeRevision
-                ) {
-                    const push = (name, value) => defeatProgressPackets.push(this.packet(name, value))
-                    notifyConditionAchievements({ ...context, push, pushBefore: push }, 'maple-second-stage')
-                }
-                if (
-                    battleReport &&
-                    (state.playerDamagePeakProgress?.noticeRevision ?? 0) !== beforeDamagePeakNoticeRevision
-                ) {
-                    const push = (name, value) => defeatProgressPackets.push(this.packet(name, value))
-                    notifyConditionAchievements({ ...context, push, pushBefore: push }, 'player-damage-peak')
-                }
-                if (
-                    battleReport &&
-                    ((state.worldBossKillProgress?.revision ?? 0) !== worldBossKillRevision ||
-                        (state.worldBossNoDamageProgress?.revision ?? 0) !== worldBossNoDamageRevision)
-                ) {
-                    const push = (name, value) => worldKillProgressPackets.push(this.packet(name, value))
-                    notifyWorldBossJourney({ ...context, push, pushBefore: push })
-                    notifyWorldBossAchievements({ ...context, push, pushBefore: push })
-                }
-                const crisisProgressPackets = []
-                if (battleReport && crisisRevision(state) !== beforeCrisisRevision) {
-                    const push = (name, value) => crisisProgressPackets.push(this.packet(name, value))
-                    notifyCrisisJourney({ ...context, push, pushBefore: push })
-                    notifyCrisisAchievements({ ...context, push, pushBefore: push })
-                }
-                const cultRankProgressPackets = []
-                const npcWeatherProgressPackets = []
-                if (battleReport && (state.npcDuelWeatherProgress?.revision ?? 0) !== beforeNpcWeatherRevision) {
-                    const push = (name, value) => npcWeatherProgressPackets.push(this.packet(name, value))
-                    notifyNpcWeatherAchievements({ ...context, push, pushBefore: push })
-                }
-                if (battleReport && (state.cultRankRevision ?? 0) !== beforeCultRankRevision) {
-                    const push = (name, value) => cultRankProgressPackets.push(this.packet(name, value))
-                    notifyCultRankAchievements({ ...context, push, pushBefore: push })
-                }
+                const battleNotices = progressBefore && publishBattleProgress(this, context, progressBefore)
                 const systemPackets = [
                     ...medicineCleanup,
                     ...((state.appearanceRevision ?? 0) !== appearanceRevision
@@ -2637,12 +2824,7 @@ export class Game {
                         : []),
                     ...packets,
                     ...pushes,
-                    ...defeatProgressPackets,
-                    ...weeklyClearProgressPackets,
-                    ...worldKillProgressPackets,
-                    ...crisisProgressPackets,
-                    ...npcWeatherProgressPackets,
-                    ...cultRankProgressPackets,
+                    ...(battleNotices ?? []),
                     ...((state.explorationKillRevision ?? 0) !== explorationKillRevision
                         ? [this.packet('CSProtoWorldExplorationSync', killExplorationSnapshot(this.tables, state))]
                         : []),
@@ -2655,13 +2837,38 @@ export class Game {
                     { ...context, push: (name, value) => delivered.push(this.packet(name, value)) },
                     systemPlan?.ids ?? [],
                 )
+                observation?.finish(state, delivered.length - packets.length - pushes.length, before, calendar)
                 return delivered
             },
             mountActionPersistence(
                 systemUnlockPersistence(
                     dnaTreePersistence({
+                        commitOwner,
+                        managedRows: true,
+                        // Scene completion still executes every observer and
+                        // commits its changes before publication. Borrow the
+                        // same private COW view as AOI instead of decoding the
+                        // whole saved account solely for this notification.
+                        local:
+                            presence ||
+                            ecology ||
+                            sceneLoaded ||
+                            (this.store.layoutVersion === 5 &&
+                                deferredMessages.has(e.name) &&
+                                !durableProgress.has(e.name) &&
+                                e.name !== 'CSProtoBattleInfoReduce'),
+                        // Reusing a COW draft does not require moving this
+                        // existing synchronous notification onto the writer.
+                        asyncCommit: !sceneLoaded,
+                        observation,
+                        achievementSources:
+                            this.store.layoutVersion === 5 &&
+                            e.name !== 'CSProtoBattleInfoReduce' &&
+                            !combatNotice &&
+                            this.tables,
                         defer:
                             deferredMessages.has(e.name) &&
+                            !(this.store.layoutVersion === 5 && durableProgress.has(e.name)) &&
                             !(e.name === 'CSProtoBattleInfoReduce' && battleTeamRead?.route?.run_id),
                         // Scoped task retries still run observers and encoding.
                         // Persist real changes; a pure terminal ACK needs no write.
@@ -2676,6 +2883,9 @@ export class Game {
                         persistWhen:
                             e.name === 'CSProtoBattleInfoReduce'
                                 ? (draft, base) =>
+                                      (this.store.layoutVersion === 5 &&
+                                          (draft.combat?.enemyTerminals !== base.combat?.enemyTerminals ||
+                                              taskProgressChanged(draft, base))) ||
                                       draft.abyss !== base.abyss ||
                                       (draft.npcFastKillProgress?.revision ?? 0) !==
                                           (base.npcFastKillProgress?.revision ?? 0) ||
@@ -2707,46 +2917,7 @@ export class Game {
                                       (draft.worldEnemyRespawns?.revision ?? 0) !==
                                           (base.worldEnemyRespawns?.revision ?? 0) ||
                                       (draft.cultRankRevision ?? 0) !== (base.cultRankRevision ?? 0) ||
-                                      (draft.heroDefeatProgress?.revision ?? 0) !==
-                                          (base.heroDefeatProgress?.revision ?? 0) ||
-                                      (draft.petDefeatProgress?.revision ?? 0) !==
-                                          (base.petDefeatProgress?.revision ?? 0) ||
-                                      (draft.bossBreakKillProgress?.revision ?? 0) !==
-                                          (base.bossBreakKillProgress?.revision ?? 0) ||
-                                      (draft.bossLowHpProgress?.revision ?? 0) !==
-                                          (base.bossLowHpProgress?.revision ?? 0) ||
-                                      (draft.heroSkillKillProgress?.revision ?? 0) !==
-                                          (base.heroSkillKillProgress?.revision ?? 0) ||
-                                      (draft.playerDamageProgress?.noticeRevision ?? 0) !==
-                                          (base.playerDamageProgress?.noticeRevision ?? 0) ||
-                                      (draft.characterSummonDamageProgress?.noticeRevision ?? 0) !==
-                                          (base.characterSummonDamageProgress?.noticeRevision ?? 0) ||
-                                      (draft.lumiDamageProgress?.noticeRevision ?? 0) !==
-                                          (base.lumiDamageProgress?.noticeRevision ?? 0) ||
-                                      (draft.xiangziSummonDamageProgress?.noticeRevision ?? 0) !==
-                                          (base.xiangziSummonDamageProgress?.noticeRevision ?? 0) ||
-                                      (draft.characterHealProgress?.noticeRevision ?? 0) !==
-                                          (base.characterHealProgress?.noticeRevision ?? 0) ||
-                                      (draft.teraraHealProgress?.noticeRevision ?? 0) !==
-                                          (base.teraraHealProgress?.noticeRevision ?? 0) ||
-                                      (draft.xiaoyuBuffProgress?.noticeRevision ?? 0) !==
-                                          (base.xiaoyuBuffProgress?.noticeRevision ?? 0) ||
-                                      (draft.nonoBreakProgress?.noticeRevision ?? 0) !==
-                                          (base.nonoBreakProgress?.noticeRevision ?? 0) ||
-                                      (draft.pengpengHitProgress?.noticeRevision ?? 0) !==
-                                          (base.pengpengHitProgress?.noticeRevision ?? 0) ||
-                                      (draft.metsaPickupProgress?.noticeRevision ?? 0) !==
-                                          (base.metsaPickupProgress?.noticeRevision ?? 0) ||
-                                      (draft.faridahPursuitProgress?.noticeRevision ?? 0) !==
-                                          (base.faridahPursuitProgress?.noticeRevision ?? 0) ||
-                                      (draft.lilyGuardProgress?.noticeRevision ?? 0) !==
-                                          (base.lilyGuardProgress?.noticeRevision ?? 0) ||
-                                      (draft.mapleSecondStageProgress?.noticeRevision ?? 0) !==
-                                          (base.mapleSecondStageProgress?.noticeRevision ?? 0) ||
-                                      (draft.overlimitDamageProgress?.noticeRevision ?? 0) !==
-                                          (base.overlimitDamageProgress?.noticeRevision ?? 0) ||
-                                      (draft.playerDamagePeakProgress?.noticeRevision ?? 0) !==
-                                          (base.playerDamagePeakProgress?.noticeRevision ?? 0)
+                                      battleNoticeChanged(draft, base)
                                 : deferredTaskProgress.has(e.name) || e.name === 'CSProtoRequestHeroElement'
                                   ? (draft, base) => {
                                         if ((draft.taskItemRevision ?? 0) !== (base.taskItemRevision ?? 0)) return true
@@ -2758,29 +2929,40 @@ export class Game {
                                   : undefined,
                         fork:
                             e.name === 'CSProtoBattleInfoReduce'
-                                ? forkBattleReport
+                                ? this.store.layoutVersion === 5
+                                    ? forkV5Report
+                                    : forkBattleReport
                                 : deferredMessages.has(e.name)
-                                  ? forkWithoutPets
+                                  ? (base) => forkAchievementSources(base, forkWithoutPets(base), true)
                                   : undefined,
+                        ...(combatNotice && {
+                            defer: true,
+                            logDeferred: true,
+                            persistWhen: (draft, base) =>
+                                persistCombatNotice(draft, base, summonNotice, this.store.layoutVersion === 5),
+                            fork: (base) => forkCombatNotice(base, this.store.layoutVersion === 5),
+                        }),
                     }),
                 ),
             ),
         )
     }
-    closeFoodSession(session) {
+    closeFoodSession(session, disconnectedAt) {
         if (!session?.entered || !session.id) return
-        const current = this.store.load(session.id).state
-        if (
-            !current.heroFood &&
-            !current.mountNoFoodRuntime &&
-            !Object.values(current.combat?.friendlyPets ?? {}).some((row) => row.alive_state === 1)
+        const due = this.store.read(
+            session.id,
+            (state) =>
+                !!state.heroFood ||
+                !!state.mountNoFoodRuntime ||
+                Object.values(state.combat?.friendlyPets ?? {}).some((row) => row.alive_state === 1),
+            { cacheKey: session },
         )
-            return
+        if (!due) return
         this.store.transact(session.id, 0, (state) => {
             const c = {
                 state,
                 tables: this.tables,
-                now: this.clock(),
+                now: disconnectedAt ?? this.clock(),
                 combatSessionId: session.token,
                 pushBefore: () => {},
             }
@@ -2831,7 +3013,7 @@ export class Game {
         const check = this.store.read(id, (state) => {
             const run = state.combat?.npcDuel,
                 phase = state.multiCampaign?.arena_status,
-                corpseAt = arenaCorpseDeadline(state)
+                wallAt = arenaWallDeadline(state)
             const active =
                 !!run &&
                 run.map_id === state.world.map_id &&
@@ -2839,7 +3021,7 @@ export class Game {
                     (!run.pause ||
                         run.summon_perform ||
                         (phase === 4 && (run.scores[1] <= 0 || run.scores[2] <= 0)))) ||
-                    Number.isFinite(corpseAt)) &&
+                    Number.isFinite(wallAt)) &&
                 run.entities_sent !== false &&
                 state.kiboDuelLoadingCompleteAt !== undefined
             const deadline =
@@ -2856,8 +3038,8 @@ export class Game {
                 active,
                 due: active && npcArenaTickDue(state, exact),
                 wake:
-                    active && (Number.isFinite(deadline) || Number.isFinite(corpseAt))
-                        ? Math.min(Number.isFinite(deadline) ? secondsToArenaMs(deadline) : Infinity, corpseAt)
+                    active && (Number.isFinite(deadline) || Number.isFinite(wallAt))
+                        ? Math.min(Number.isFinite(deadline) ? secondsToArenaMs(deadline) : Infinity, wallAt)
                         : 0,
             }
         })
@@ -2898,19 +3080,18 @@ export class Game {
     tickRaw(id, session) {
         return withCultRankSource(this.activities.cultRankReader, () => this.tickRequest(id, session))
     }
-    tickRequest(id, session) {
-        const now = this.clock(),
-            arenaNowMs = this.arenaTime(now),
-            exact = arenaNowMs / 1000,
-            // Due predicates only inspect state; settlement below still owns
-            // its normal transactional draft and rollback boundary.
-            current = this.store.read(id, (state) => state, { cacheKey: session })
+    // The timer and local requests consult the same read-only deadlines.
+    // Settlement still runs on the original transaction and clock.
+    maintenancePlan(current, session, id, now, arenaNowMs, token) {
+        const exact = arenaNowMs / 1000
         requireProductionWorkModel(current, this.productionWorkPolicy)
+        const achievementReady = achievementSourcesDue(current, this.tables, now)
         const foodReady = !!session?.entered && heroFoodDue(current, now, session.token)
         const mountNoFoodReady = !!session?.entered && mountNoFoodDue(current, now, session.token)
         const emptyWorkReady = homeEmptyWorkDue(current, now)
         const petLifeReady = !!session?.entered && friendlyPetLifeDue(current, now, session.token)
-        const medicineReady = medicineDue(current, now)
+        const sleeping = homeTimersSleeping(session, token, this.tables, this.productionWorkPolicy, now)
+        const medicineReady = !sleeping && medicineDue(current, now)
         const breakReady = serverBreakDue(current, arenaNowMs)
         const energyReady = !!session?.entered && combatEnergyDue(this.tables, current, arenaNowMs)
         const entrustCorpseReady = !!session?.entered && entrustCorpsesDue(current, arenaNowMs)
@@ -2927,13 +3108,15 @@ export class Game {
             normalRespawnReady = !!session?.entered && bossWorldReady && worldEnemyRespawnDue(current, now)
         const rebornDoorReady = !!session?.entered && bossWorldReady && this.rebornDoors.due(current, now)
         const homeDue =
-                productionDue(current, now) ||
-                (this.productionWorkPolicy && productionWorkDue(this.tables, current, now, this.productionWorkPolicy)),
+                !sleeping &&
+                (productionDue(current, now) ||
+                    (this.productionWorkPolicy &&
+                        productionWorkDue(this.tables, current, now, this.productionWorkPolicy))),
             perennialReady = perennialWaterDue(this.tables, current, now),
             dnaReady = dnaTreesDue(this.tables, current, now),
-            ranchReady = ranchDue(this.tables, current, now),
-            collectionReady = collectionDue(current, now),
-            exchangeReady = homeExchangeDue(this.tables, current, now),
+            ranchReady = !sleeping && ranchDue(this.tables, current, now),
+            collectionReady = !sleeping && collectionDue(current, now),
+            exchangeReady = !sleeping && homeExchangeDue(this.tables, current, now),
             simpleDue = simpleProductionDue(current, now),
             dormDue = dormDayDue(this.tables, current, now),
             activityDue = this.activities.due(current, now),
@@ -2945,7 +3128,8 @@ export class Game {
                 session?.entered && session.id === id && this.abyssTickOwners.get(id) === session
                     ? abyssTimeoutDue(this.tables, current, now)
                     : false,
-            durable =
+            progress =
+                achievementReady ||
                 entrustCorpseReady ||
                 emptyWorkReady ||
                 mountNoFoodReady ||
@@ -2967,37 +3151,88 @@ export class Game {
                 cultPreparationReady ||
                 dailyActiveDue ||
                 weeklyReady ||
-                !!abyssDue ||
-                !!npcArenaOutcome(current, exact)
-        if (
-            !energyReady &&
-            !entrustCorpseReady &&
-            !emptyWorkReady &&
-            !mountNoFoodReady &&
-            !rebornDoorReady &&
-            !bossRespawnReady &&
-            !normalRespawnReady &&
-            !worldCollectionReady &&
-            !foodReady &&
-            !petLifeReady &&
-            !medicineReady &&
-            !homeDue &&
-            !ranchReady &&
-            !collectionReady &&
-            !exchangeReady &&
-            !simpleDue &&
-            !dormDue &&
-            !activityDue &&
-            !cultPreparationReady &&
-            !dailyActiveDue &&
-            !weeklyReady &&
-            !arenaDue &&
-            !abyssDue &&
-            !breakReady &&
-            !perennialReady &&
-            !dnaReady
-        )
-            return []
+                !!abyssDue
+        if (!progress && !energyReady && !arenaDue && !breakReady && !perennialReady) {
+            if (token && !sleeping)
+                scheduleHomeTimers(
+                    session,
+                    token,
+                    this.tables,
+                    this.productionWorkPolicy,
+                    current,
+                    now,
+                    current.homeExchange ? exchangeClock(this.tables, now).settleAt : Infinity,
+                )
+            return
+        }
+        return {
+            achievementReady,
+            energyReady,
+            entrustCorpseReady,
+            emptyWorkReady,
+            mountNoFoodReady,
+            rebornDoorReady,
+            bossRespawnReady,
+            normalRespawnReady,
+            worldCollectionReady,
+            foodReady,
+            petLifeReady,
+            medicineReady,
+            homeDue,
+            ranchReady,
+            collectionReady,
+            exchangeReady,
+            simpleDue,
+            dormDue,
+            activityDue,
+            cultPreparationReady,
+            dailyActiveDue,
+            weeklyReady,
+            arenaDue,
+            abyssDue,
+            breakReady,
+            perennialReady,
+            dnaReady,
+            durable: progress || !!npcArenaOutcome(current, exact),
+        }
+    }
+    tickRequest(id, session) {
+        const now = this.clock(),
+            arenaNowMs = this.arenaTime(now),
+            current = this.store.read(id, (state) => state, { cacheKey: session }),
+            token = session && this.store.layoutVersion === 5 && this.store.readCacheToken?.(id),
+            plan = this.maintenancePlan(current, session, id, now, arenaNowMs, token)
+        if (!plan) return []
+        const {
+            achievementReady,
+            energyReady,
+            entrustCorpseReady,
+            emptyWorkReady,
+            mountNoFoodReady,
+            rebornDoorReady,
+            bossRespawnReady,
+            normalRespawnReady,
+            worldCollectionReady,
+            foodReady,
+            petLifeReady,
+            medicineReady,
+            homeDue,
+            ranchReady,
+            collectionReady,
+            exchangeReady,
+            simpleDue,
+            dormDue,
+            activityDue,
+            cultPreparationReady,
+            dailyActiveDue,
+            weeklyReady,
+            arenaDue,
+            abyssDue,
+            breakReady,
+            perennialReady,
+            dnaReady,
+            durable,
+        } = plan
         return this.store.transact(
             id,
             0,
@@ -3350,6 +3585,13 @@ export class Game {
                         }),
                     )
                 }
+                if (achievementReady)
+                    notifyAchievements({
+                        state,
+                        tables: this.tables,
+                        now,
+                        pushBefore: (name, value) => packets.push(this.packet(name, value)),
+                    })
                 const systemPlan = state.systemUnlockProgress === undefined ? null : this.systemUnlocks.observe(state)
                 const delivered = this.systemUnlocks.deliver(state, packets, systemPlan, (name, value) =>
                     this.packet(name, value),
@@ -3367,7 +3609,10 @@ export class Game {
                 return delivered
             },
             systemUnlockPersistence({
+                achievementSources: this.store.layoutVersion === 5 && this.tables,
+                skipUnchanged: achievementReady,
                 defer: !durable,
+                managedRows: durable,
                 fork: durable
                     ? undefined
                     : energyReady
@@ -3432,7 +3677,12 @@ export class Game {
             state.combat?.npcDuel?.map_id === state.world.map_id
                 ? npcArenaClockSnapshot({ state, now, arena_now_ms: this.arenaTime(now) })
                 : null
-        return [
+        // Producers below may initialize home, activity and calendar facts.
+        // Observe only after they finish, then encode at the original wire slot.
+        // This removes both the entry-wide write watcher and a second pass on
+        // the first ordinary request; no work is moved into another request.
+        const achievementSlot = Symbol('achievement')
+        const packets = [
             this.packet('CSProtoEnterGameCallbackStart', {
                 reconnect: !!r.reconnect,
                 player_id: session.id,
@@ -3525,7 +3775,7 @@ export class Game {
             this.packet('SCProtoOculusSync', astraxiomSnapshot(this.tables, state)),
             this.packet('CSProtoWorldBossChestInfoSync', bossFirstChestInfo(this.tables, state)),
             ...(this.noviceTasks ? [this.packet('CSProtoNoviceTaskInfoSync', this.noviceTasks.initial(state))] : []),
-            this.packet('CSProtoAchievementSync', achievementSnapshot(this.tables, state, now)),
+            achievementSlot,
             this.packet('SCProtoJourneySync', journeySnapshot(this.tables, state)),
             this.packet('SCProtoBattlePassSync', battlePassSnapshot(this.tables, state, now)),
             this.packet('CSProtoDailyActiveInfoSync', initialActiveSnapshot(this.tables, state, now)),
@@ -3544,7 +3794,7 @@ export class Game {
             this.packet('CSProtoEntrustInfoSync', entrustInfoSnapshot(state)),
             this.packet('CSProtoInstanceInfoSync', entrustInstanceSnapshot(this.tables, state)),
             this.packet('CSProtoRepeatEventSync', repeatSnapshot(state, this.activities, now)),
-            this.packet('CSProtoRepeatEventTaskSync', repeatTaskSnapshot(this.tables, state)),
+            this.packet('CSProtoRepeatEventTaskSync', repeatTaskSnapshot(this.tables, state, this.activities, now)),
             ...repeatRewards,
             this.packet('SCProtoDungeonMaterialInfoSync', materialDungeonSnapshot(state)),
             this.packet('CSProtoMultiCampaignInfoSync', {
@@ -3689,5 +3939,19 @@ export class Game {
                       .map((value) => this.packet('CSProtoMultiCampaignSetTeamOptionSync', value))
                 : []),
         ]
+        const tracked =
+            this.store.layoutVersion === 5 &&
+            !state.sharedTeamRun &&
+            !state.multiCampaign &&
+            !state.storyCampaign &&
+            !state.cultTrial &&
+            !state.abyssRun &&
+            !state.entrust?.run &&
+            !state.trialGroup
+        packets[packets.indexOf(achievementSlot)] = this.packet(
+            'CSProtoAchievementSync',
+            achievementSnapshot(this.tables, state, now, undefined, tracked ? 'tracked' : false),
+        )
+        return packets
     }
 }

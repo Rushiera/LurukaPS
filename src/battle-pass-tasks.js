@@ -9,6 +9,7 @@ import { preparedSystemAccess } from './system-access.js'
 import { repeatClearRule, repeatClearMatches, repeatClearKey, repeatClearPeriodValue } from './repeat-event-progress.js'
 import { mainEntrustClearRule, mainEntrustClearKey, mainEntrustClearPeriodValue } from './main-entrust-progress.js'
 import { ErrorCode } from './error-codes.js'
+import { readDraftField } from './query-draft.js'
 import { ensure } from './handlers/common.js'
 import { battlePassModel, battlePassRow, prepareBattlePass, requireBattlePass } from './battle-pass.js'
 import { battlePassLevelInfo } from './battle-pass-buy-level.js'
@@ -347,19 +348,25 @@ export function recordBattlePassAcquisition(tables, state, type, id, amount) {
         [season]: { ...counts, [key]: Math.min(0xffffffff, (counts[key] ?? 0) + amount) },
     }
 }
-export function publishBattlePassTasks(c, prepared) {
-    const data = battlePassTaskSnapshot(c.tables, c.state, c.now, prepared)
-    prepared.ledger.taskSignature = JSON.stringify([
+function taskSignature(prepared, data) {
+    return JSON.stringify([
         prepared.key,
         prepared.ledger.level,
         prepared.ledger.exp,
         prepared.ledger.curr_week_exp,
         data,
     ])
+}
+function pushTaskSnapshot(c, prepared, data, signature) {
+    prepared.ledger.taskSignature = signature
     c.pushBefore('SCProtoBattlePassBatchTaskSync', {
         one_task: [...data.day_task, ...data.week_task, ...data.forever_task],
         info: battlePassLevelInfo(prepared.season, prepared.ledger),
     })
+}
+export function publishBattlePassTasks(c, prepared) {
+    const data = battlePassTaskSnapshot(c.tables, c.state, c.now, prepared)
+    pushTaskSnapshot(c, prepared, data, taskSignature(prepared, data))
 }
 export function notifyBattlePassTasks(c) {
     const p = prepareBattlePass(c.tables, c.state, c.now)
@@ -381,7 +388,12 @@ export function notifyBattlePassTasks(c) {
         ...model.systemIds.map((id) => Number(systemReady(c.tables, c.state, id))),
         ...model.taskIds.map((id) => Number((c.state.taskRecords ?? []).some((r) => r.task_id === id && r.count > 0))),
         ...model.growupIds.map(
-            (id) => new Set((c.state.activities?.[id]?.growup?.end_data?.complete_end ?? []).map((x) => x.id)).size,
+            (id) =>
+                new Set(
+                    (readDraftField(c.state, 'activities')?.[id]?.growup?.end_data?.complete_end ?? []).map(
+                        (x) => x.id,
+                    ),
+                ).size,
         ),
         ...model.abyssLevelIds.map((id) => battlePassAbyssValue(c.tables, c.state, id, c.now)),
         ...model.surveyIds.map((id) => kiboSurveyTaskValue(c.tables, c.state, id, c.now)),
@@ -389,11 +401,10 @@ export function notifyBattlePassTasks(c) {
     ].join(':')
     if (source === p.ledger.observedSources) return
     const data = battlePassTaskSnapshot(c.tables, c.state, c.now, p),
-        signature = JSON.stringify([p.key, p.ledger.level, p.ledger.exp, p.ledger.curr_week_exp, data])
+        signature = taskSignature(p, data)
     p.ledger.observedSources = source
     if (signature === p.ledger.taskSignature) return
-    p.ledger.taskSignature = signature
-    publishBattlePassTasks(c, p)
+    pushTaskSnapshot(c, p, data, signature)
 }
 function grantTaskExp(c, prepared, row) {
     const { ledger, season } = prepared,

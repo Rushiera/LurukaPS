@@ -1,13 +1,14 @@
 import { ErrorCode } from './error-codes.js'
+import { worldView, putWorld, hasWorldDraft } from './world-object-draft.js'
 import { ensure } from './handlers/common.js'
 import { tableExportManifest } from './table-source.js'
+import { collectingSpawners } from './world-collecting-catalogue.js'
 
 const uint = (n) => Number.isSafeInteger(n) && n >= 0 && n <= 0xffffffff
 const day = 86400
 // Current CN TimeUtility initializes timezone8; the reset hour comes from the
 // current game table, independently of the player's simulated world clock.
 const zone = 8 * 3600
-const collecting = new WeakMap()
 const calendar = new WeakMap()
 
 function clock(state) {
@@ -39,18 +40,14 @@ function nextBoundary(tables, time) {
     return next
 }
 function ordinary(tables, row, spawner, record) {
-    if (!collecting.has(tables))
-        collecting.set(
-            tables,
-            new Set(tables.get('world_collecting').flatMap((entry) => String(entry.spawnerId).split('|').map(Number))),
-        )
+    const collecting = collectingSpawners(tables)
     return (
         !!row &&
         !!spawner &&
         tables.find('world_city', row.cityId)?.type === 1 &&
         spawner.objectType === 12 &&
         String(spawner.spawnerReborn) === '2' &&
-        collecting.get(tables).has(spawner.id) &&
+        collecting.has(spawner.id) &&
         row.initStatus === 0 &&
         row.initialCompleteState === 0 &&
         row.isstory === 0 &&
@@ -110,24 +107,37 @@ export function initializeWorldDailyCollections(tables, state, now) {
         return { resets: [], updates: [] }
     }
     ensure(uint(now), 'Daily world collection time is invalid', ErrorCode.GameConfig)
-    const current = state.worldObjects ?? {},
+    const current = worldView(state) ?? {},
         resets = [],
         updates = [],
         undated = []
     let records = current,
         next = 0
-    for (const [key, record] of Object.entries(current)) {
+    function save(key, value) {
+        if (hasWorldDraft(state)) return putWorld(state, key, value)
+        if (records === current) records = { ...current }
+        records[key] = value
+    }
+    const scenes = new Map()
+    for (const key of Object.keys(current)) {
+        const record = current[key]
         if (!/^[1-9]\d*:[1-9]\d*$/.test(key) || !record || typeof record !== 'object') continue
-        const [map, id] = key.split(':').map(Number)
-        if (tables.find('world_city', map)?.type !== 1) continue
-        const name = 'worldmap_' + map,
-            manifest = tableExportManifest(tables)
-        // Only a complete source directory proves this scene has no static
-        // subtable. A declared file disappearing must not consume the timer.
-        if (manifest && !manifest.names.has(name)) continue
+        const split = key.indexOf(':'),
+            map = Number(key.slice(0, split))
+        if (!scenes.has(map)) {
+            const name = 'worldmap_' + map
+            const world = tables.find('world_city', map)?.type === 1
+            const manifest = world && tableExportManifest(tables)
+            scenes.set(map, world && (!manifest || manifest.names.has(name)) ? name : null)
+        }
+        const name = scenes.get(map)
+        if (!name) continue
+        const id = Number(key.slice(split + 1))
+        // Still validate declared map sources, including for inactive records.
         const row = tables.find(name, id)
-        const spawner = row && tables.find('world_spawner', row.spawnerId)
-        if (!ordinary(tables, row, spawner, record) || !progress(record)) continue
+        if (!row || !progress(record)) continue
+        const spawner = tables.find('world_spawner', row.spawnerId)
+        if (!ordinary(tables, row, spawner, record)) continue
         if (!(uint(record.time) && record.time > 0) && !(uint(record.next_time) && record.next_time > 0))
             undated.push(key)
         const at = deadline(tables, record, now)
@@ -152,15 +162,13 @@ export function initializeWorldDailyCollections(tables, state, now) {
                 state_data: { step: 0, complete: false },
                 claims: {},
             }
-            if (records === current) records = { ...current }
-            records[key] = fresh
+            save(key, fresh)
             resets.push({ map_id: map, obj: fresh })
         } else {
             next = next ? Math.min(next, at) : at
             if (record.next_time !== at) {
                 const scheduled = { ...record, next_time: at }
-                if (records === current) records = { ...current }
-                records[key] = scheduled
+                save(key, scheduled)
                 updates.push({ map_id: map, obj: scheduled })
             }
         }
@@ -179,12 +187,12 @@ export function initializeWorldDailyCollections(tables, state, now) {
     return { resets, updates }
 }
 
-export function refreshWorldDailyCollections(c) {
-    if (c.state.sharedTeamRun) return false
+export function prepareWorldDailyCollections(c) {
+    if (c.state.sharedTeamRun) return null
     const value = clock(c.state)
-    if (value && !worldDailyCollectionsDue(c.state, c.now)) return false
+    if (value && !worldDailyCollectionsDue(c.state, c.now)) return null
     const changes = initializeWorldDailyCollections(c.tables, c.state, c.now),
-        push = c.pushBefore ?? c.push
+        messages = []
     for (const [kind, cmd] of [
         ['resets', 38],
         ['updates', 47],
@@ -193,7 +201,7 @@ export function refreshWorldDailyCollections(c) {
             .filter((entry) => entry.map_id === c.state.world.map_id)
             .map(({ obj: { claims, ...obj } }) => obj)
         if (!objs.length) continue
-        push('CSProtoWorldMapSync', {
+        const payload = {
             cmd,
             map_id: c.state.world.map_id,
             map_info: {
@@ -204,9 +212,18 @@ export function refreshWorldDailyCollections(c) {
                 ...(kind === 'resets' ? { default_objs: objs.map((obj) => obj.obj_id) } : {}),
                 objs,
             },
+        }
+        messages.push({
+            value: payload,
+            fullScene: objs.some((obj) => obj.expand_data?.battle_group || obj.expand_data?.random_battle_group),
         })
     }
-    return changes.resets.length > 0 || changes.updates.length > 0
+    return { changed: changes.resets.length > 0 || changes.updates.length > 0, messages }
+}
+export function refreshWorldDailyCollections(c) {
+    const plan = prepareWorldDailyCollections(c)
+    for (const message of plan?.messages ?? []) (c.pushBefore ?? c.push)('CSProtoWorldMapSync', message.value)
+    return !!plan?.changed
 }
 
 export function scheduleWorldDailyCollection(tables, state, row, spawner, record, now) {

@@ -1,24 +1,366 @@
+import { CombatLayout, copySceneRoot, createLayout, ensureLayoutColumns, indexedMap } from './combat-layout.js'
+import { queryDraft, readDraftField } from './query-draft.js'
+import { manageWorld, worldView } from './world-object-draft.js'
+import { managePets } from './roster-draft.js'
+import { copyWithTrackedRows, forkAchievementSources, invalidateAchievementSources } from './dirty-rows.js'
+import { watchAchievementWrites } from './achievement-write-sources.js'
+import { createHistoryIndex, historyReader, copyDecoded } from './entity-layout.js'
+import { homeDeadlines } from './home-deadlines.js'
+import {
+    sealDamageJournal,
+    BreakReceiptSnapshot,
+    restoreDamageJournal,
+    sharesDamageJournal,
+    reusableDamageRecord,
+    forkCombatJournal,
+    journalCount,
+} from './damage-journal.js'
+import { serialize, Serializer, Deserializer } from 'node:v8'
+import { isDeepStrictEqual } from 'node:util'
+import { matchesEnergyRoster } from './roster-index.js'
+import { playerWriter, batchCommitted } from './player-writer.js'
+import { randomUUID, createHash } from 'node:crypto'
+import { PlayerSections, createLegacySections } from './player-sections.js'
+import { Worker } from 'node:worker_threads'
 import { ErrorCode } from './error-codes.js'
 import { publicProfile } from './public-profile.js'
+import { profileColumns, coreProfile, coreBasic } from './player-core-layout.js'
 import Database from 'better-sqlite3'
 import fs from 'node:fs'
 import path from 'node:path'
+// At most eight entries. Recompute the budget on insertion so all eviction paths stay independent.
+function retainSnapshot(cache, id, revision, { json: state, sections, index }) {
+    if (index?.header || cache.size >= 8) return
+    let remaining = 8 * 1024 * 1024
+    for (const row of cache.values()) remaining -= row.chars
+    const chars = Object.values(sections).reduce((n, text) => n + text.length, state.length)
+    if (chars <= remaining) cache.set(id, { state, revision, sections, chars })
+}
+// Committed records are replaced, not mutated, by the combat journal. Keep
+// unchanged rows, but detach new rows and any nested ability snapshots.
+function copyJournal(rows, previous, retain = false) {
+    const copy = Object.create(null)
+    for (const id of Object.keys(rows)) {
+        const row = rows[id]
+        if ((retain && reusableDamageRecord(row)) || row === previous?.[id]) {
+            copy[id] = row
+            continue
+        }
+        if (!row || typeof row !== 'object' || Array.isArray(row)) {
+            copy[id] = structuredClone(row)
+            continue
+        }
+        const saved = (copy[id] = { ...row })
+        for (const key in saved) {
+            const value = saved[key]
+            if (value && typeof value === 'object')
+                saved[key] =
+                    key === 'snapshot' &&
+                    Object.getPrototypeOf(value) === Object.prototype &&
+                    !Object.keys(value).length
+                        ? {}
+                        : structuredClone(value)
+        }
+    }
+    return Object.setPrototypeOf(copy, Object.prototype)
+}
+// Never send live indexes, connection data, journals or read tokens.
+const writerRows = (rows) =>
+    rows.map(({ id, revision, logs, json, changes }) => ({ id, revision, logs, json, changes }))
+// Only session telemetry and counters keyed by this exact connection.
+// Unknown legacy shapes and all cross-connection receipts remain durable.
+function connectionField(key, value, scope, ownsSummons) {
+    switch (key) {
+        case 'summonRequests':
+        case 'summonSession':
+            // The next connection rebuilds this pair before its first
+            // summon. Actor records remain available for cleanup.
+            return ownsSummons
+        case 'hurt_receipts':
+        case 'hitSpRecovery':
+            return value?.scope === scope
+        case 'energyTrace':
+            return Array.isArray(value) && value.length <= 24
+        case 'nearDeathReports':
+            return Array.isArray(value) && value.length <= 48
+        case 'kiboDuelTreeReport':
+            return Array.isArray(value?.guids) && value.guids.length <= 256 && Number.isSafeInteger(value.received_at)
+        default:
+            return false
+    }
+}
+const bossTrace = (value) => Array.isArray(value) && value.length <= 32
+const presenceFields = new Set(['worldObjectAoi', 'combatEnemyPresentations'])
+const admissionBranches = new Map([['combat', new Set(['enemyActivations', 'nextEnemyGeneration'])]])
+const calendarFields = new Set([...presenceFields, 'worldObjects', 'worldDailyCollectionClock', 'battlePass'])
+// Private, process-only snapshot. Decode once per reader instead of cloning
+// on both sides of the commit. The base V8 codec copies typed array backing
+// stores on read, so a detached draft cannot modify the saved bytes.
+function sealSession(session) {
+    const writer = new Serializer()
+    writer.writeHeader()
+    writer.writeValue(session)
+    return writer.releaseBuffer()
+}
+function openSession(bytes) {
+    const reader = new Deserializer(bytes)
+    reader.readHeader()
+    return reader.readValue()
+}
+// A detached synchronous draft may have cloned a previously sealed cache.
+// Never infer provenance from the shape of a legacy row alone.
+function derivedEnergy(state, connection) {
+    const battle = state.combat
+    if (!connection || state.sharedTeamRun || battle?.npcDuel || battle?.energyModel !== 3 || !battle.energySpecs)
+        return
+    const { energySpecs, energyActorKey } = battle
+    if (matchesEnergyRoster(energySpecs, energyActorKey)) return { energySpecs, energyActorKey }
+    const previous = connection.energy
+    if (previous && previous.energyActorKey === energyActorKey && isDeepStrictEqual(previous.energySpecs, energySpecs))
+        return previous
+}
+// Damage-element attribution lives for this Store. Real connection-scoped
+// receipts can only match that connection. Cross-session Break stays durable.
 export class Store {
+    #sections
+    #lock
+    #connections = new Map()
+    #conflicts = new Map()
+    #failedRevisions
+    #totalChanges
+    #checkRevisions(rows) {
+        if (this.layoutVersion !== 5) return
+        // Only on failure, after rollback or before this player's first
+        // UPDATE. A failed child-row write must never quarantine a good ID.
+        this.#failedRevisions ??= this.db.prepare(
+            'SELECT x.key AS idx,p.revision AS actual FROM json_each(?) x LEFT JOIN players p ON p.account_id=x.value',
+        )
+        for (const { idx, actual } of this.#failedRevisions.all(JSON.stringify(rows.map((r) => r.id)))) {
+            const { id, revision: expected } = rows[idx]
+            if (actual === expected || this.#conflicts.has(id) || (actual === null && !this.pending.has(id))) continue
+            const error = Error(
+                `Player revision mismatch: ${id} (expected ${expected}, found ${actual ?? 'missing'}); writes frozen`,
+            )
+            this.#conflicts.set(id, error)
+            console.warn(error.message)
+        }
+    }
+    #assertWritable(id) {
+        const error = this.#conflicts.get(id)
+        if (error) throw error
+    }
+    #snapshot(id, state, revision, baseline, connection = this.#connections.get(id)) {
+        this.#assertWritable(id)
+        try {
+            return this.#pack(id, state, revision, baseline, connection)
+        } catch (error) {
+            this.#checkRevisions([{ id, revision }])
+            throw error
+        }
+    }
+    #pendingSnapshot(id, draft, connection = this.#connections.get(id)) {
+        const { state, revision } = draft
+        if (draft.scene && connection?.revision === revision && draft.scene.index.session?.scope === connection.scope) {
+            this.#assertWritable(id)
+            return draft.scene
+        }
+        // A first online save must also retire legacy connection-scoped
+        // telemetry. Never borrow another session's committed projection.
+        const base = draft.beforeMove?.index.session ?? connection
+        if (
+            (draft.movementOnly || draft.beforeMove?.index.session) &&
+            connection?.revision === revision &&
+            this.#connections.get(id) === connection &&
+            base.scope === connection.scope
+        ) {
+            this.#assertWritable(id)
+            const snap = this.#sections.packMovement(id, revision, state.world, draft.beforeMove)
+            if (snap) {
+                const live = this.#journals.get(id)
+                if (live?.revision === revision) snap.journal = live.journal
+                // Pin a new root and detach only the moved world. Never publish
+                // the mutable deferred draft or retain previous generations.
+                if (base.resident && base.observation) {
+                    const next = copySceneRoot(base.resident.state)
+                    next.world = structuredClone(state.world)
+                    const resident = { header: snap.index.header, state: next }
+                    snap.index.session = forkAchievementSources(state, { ...base, resident })
+                } else snap.index.session = connection
+                return snap
+            }
+        }
+        return this.#snapshot(id, state, revision, undefined, connection)
+    }
+    #pack(id, state, revision, baseline, connection) {
+        const battle = state.combat
+        if (!connection && (!battle || !Object.hasOwn(battle, 'breakDamageElements')))
+            return this.#sections.pack(id, state, revision, baseline)
+        const energy = derivedEnergy(state, connection)
+        const saved = { ...state },
+            session = {}
+        if (connection && bossTrace(state.bossBattleTrace)) {
+            session.bossBattleTrace = state.bossBattleTrace
+            delete saved.bossBattleTrace
+        }
+        if (battle && typeof battle === 'object' && !Array.isArray(battle)) {
+            const combat = (saved.combat = Object.create(null))
+            const ownsSummons = battle.summonSession === connection?.token
+            for (const key of Object.keys(battle)) {
+                if (key === 'breakDamageElements') continue
+                if (energy && (key === 'energySpecs' || key === 'energyActorKey')) continue
+                const value =
+                    key === 'serverBreakHurtReceipts' && this.layoutVersion === 5
+                        ? BreakReceiptSnapshot.from(battle)
+                        : battle[key]
+                if (connection && connectionField(key, value, connection.scope, ownsSummons))
+                    (session.combat ??= {})[key] = value
+                else combat[key] = value
+            }
+        }
+        const snap = this.#sections.pack(id, saved, revision, baseline)
+        const sealed = battle && this.layoutVersion === 5 && sealDamageJournal(battle)
+        if (sealed) snap.journal = sealed
+        else if (battle?.breakDamageElements)
+            snap.journal = copyJournal(
+                battle.breakDamageElements,
+                this.#journals.get(id)?.journal,
+                this.layoutVersion === 5,
+            )
+        if (snap.journal && snap.index && Number.isSafeInteger(battle.runtimeEpoch))
+            snap.index.journalEpoch = battle.runtimeEpoch
+        // The private index never crosses the worker boundary. Publication
+        // below is shared by synchronous, deferred and related-player saves.
+        const values = Object.keys(session).length ? sealSession(session) : undefined
+        // Stage only on the private generation. A failed save never publishes
+        // its dirty sources to the live connection or the SQLite worker.
+        if (connection) snap.index.session = forkAchievementSources(state, { scope: connection.scope, values, energy })
+        return snap
+    }
+    #sql
+    #deadlines
+    dueHomes(now) {
+        if (this.layoutVersion !== 5) return []
+        if (!Number.isSafeInteger(now) || now < 0) throw Error('Invalid home deadline clock')
+        this.#deadlines ??= homeDeadlines(this.db)
+        return this.#deadlines.all({ now }).filter((row) => !this.pending.has(row.account_id))
+    }
+    #journals = new Map()
+    #publish(id, revision, journal, index, newerDraft) {
+        if (this.#maps.has(id)) this.#locate(id, newerDraft ? newerDraft.state.world?.map_id : indexedMap(index))
+        const connection = this.#connections.get(id)
+        if (connection) {
+            connection.revision = revision
+            const session = index?.session?.scope === connection.scope ? index.session : undefined
+            connection.values = session?.values
+            connection.energy = session?.energy
+            connection.observation = session === connection ? undefined : session?.observation
+            connection.resident = session === connection ? undefined : session?.resident
+            forkAchievementSources(session, connection)
+        }
+        if (index?.session) delete index.session
+        if (index) this.#sections.publish(id, revision, index)
+        if (connection?.resident && this.#sections.onlineRow(id) !== connection.resident.header)
+            connection.resident = undefined
+        if (journal) this.#journals.set(id, { revision, journal, epoch: index?.journalEpoch })
+        else this.#journals.delete(id)
+    }
+    #decode(id, row, borrow = false, transaction) {
+        const state = JSON.parse(row.state)
+        const baseline = this.#sections.restore(id, row, state, borrow, transaction)
+        if (transaction) transaction.baseline = baseline
+        const connection = this.#connections.get(id)
+        if (connection?.revision === row.revision && connection.values) {
+            const session = openSession(connection.values)
+            if (session.combat) Object.assign(state.combat, session.combat)
+            if (session.bossBattleTrace) state.bossBattleTrace = session.bossBattleTrace
+        }
+        if (connection?.revision === row.revision) forkAchievementSources(connection, state, true)
+        if (state.combat) {
+            if (connection?.revision === row.revision && connection.energy)
+                Object.assign(state.combat, borrow ? connection.energy : structuredClone(connection.energy))
+            const live = this.#journals.get(id)
+            if (live?.revision !== row.revision) delete state.combat.breakDamageElements
+            else if (!restoreDamageJournal(state.combat, live.journal, borrow, copyJournal))
+                state.combat.breakDamageElements = borrow ? live.journal : copyJournal(live.journal)
+        }
+        return state
+    }
+
     // One flush interval, at most eight strings sharing 16 MiB of UTF-16.
     // Keep the committed JSON, never a mutable reference to a former draft.
     #flushed = new Map()
 
-    constructor(filename, { flushIntervalMs = 5000 } = {}) {
+    #pendingLimit = Infinity
+    #scheduled = false
+    static #acquire(filename) {
+        const file = path.resolve(filename)
+        const lock = new Database(file + '.lock', { timeout: 0 })
+        try {
+            // BEGIN EXCLUSIVE covers both paths. Older servers only check the legacy path,
+            // even when they start after us and no legacy file existed at startup.
+            lock.prepare('ATTACH DATABASE ? AS legacy').run(file + '.owner.sqlite')
+            lock.exec('BEGIN EXCLUSIVE')
+            return lock
+        } catch (error) {
+            lock.close()
+            if (error.code !== 'SQLITE_BUSY' && error.code !== 'SQLITE_LOCKED') throw error
+            throw Error('Player database already in use', { cause: error })
+        }
+    }
+    static async openServer(filename, options, logger = console) {
+        const settings = { ...options, layoutVersion: 5, exclusive: false }
+        if (filename === ':memory:') return new Store(filename, settings)
+        const file = path.resolve(filename)
+        fs.mkdirSync(path.dirname(file), { recursive: true })
+        const lock = Store.#acquire(file)
+        try {
+            const { prepareStorage } = await import('./storage-upgrade.js')
+            await prepareStorage(file, logger)
+            const store = new Store(file, settings)
+            store.#lock = lock
+            return store
+        } catch (error) {
+            lock.close()
+            throw error
+        }
+    }
+    constructor(filename, { flushIntervalMs = 5000, exclusive = false, layoutVersion, maxPendingAccounts = 64 } = {}) {
         if (!Number.isInteger(flushIntervalMs) || flushIntervalMs < 1000 || flushIntervalMs > 60000)
             throw Error('Invalid deferred flush interval')
         if (filename !== ':memory:') fs.mkdirSync(path.dirname(filename), { recursive: true })
+        if (exclusive && filename !== ':memory:') this.#lock = Store.#acquire(filename)
+        try {
+            this.#open(filename, flushIntervalMs, layoutVersion, maxPendingAccounts)
+        } catch (error) {
+            this.db?.close()
+            this.#lock?.close()
+            throw error
+        }
+    }
+    #open(filename, flushIntervalMs, layoutVersion, maxPendingAccounts) {
         this.db = new Database(filename)
         this.db.pragma('foreign_keys = ON')
         this.db.pragma('busy_timeout = 5000')
         // DELETE journal also works on VMware shared folders; use a local disk for production.
         this.db.pragma('journal_mode = DELETE')
         const version = this.db.pragma('user_version', { simple: true })
-        if (version > 3) throw Error(`Database schema ${version} is newer than this server`)
+        if (layoutVersion !== undefined && layoutVersion !== 5 && layoutVersion !== 4)
+            throw Error('Unknown storage layout')
+        if (layoutVersion && version && layoutVersion !== version)
+            throw Error('Use offline migration to change storage layout')
+        this.layoutVersion = version === 5 || layoutVersion === 5 ? 5 : 4
+        if (this.layoutVersion === 5) {
+            if (!Number.isSafeInteger(maxPendingAccounts) || maxPendingAccounts < 1)
+                throw Error('Invalid pending account limit')
+            this.#pendingLimit = maxPendingAccounts
+        }
+        if (
+            version === 0 &&
+            layoutVersion === 5 &&
+            this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table'").get()
+        )
+            throw Error('New storage requires an empty file')
+        if (version > 5) throw Error(`Database schema ${version} is newer than this server`)
         this.db.transaction(() => {
             this.db
                 .exec(`CREATE TABLE IF NOT EXISTS accounts(id INTEGER PRIMARY KEY AUTOINCREMENT, open_id TEXT NOT NULL UNIQUE, created_at INTEGER NOT NULL);
@@ -28,15 +370,32 @@ export class Store {
       CREATE TABLE IF NOT EXISTS chat_messages(id INTEGER PRIMARY KEY AUTOINCREMENT,sender_id INTEGER NOT NULL REFERENCES accounts(id),chat_type INTEGER NOT NULL,target_id TEXT NOT NULL,scope_map INTEGER NOT NULL DEFAULT 0,payload TEXT NOT NULL CHECK(json_valid(payload)));
       CREATE INDEX IF NOT EXISTS chat_sender ON chat_messages(chat_type,sender_id,id);
       CREATE INDEX IF NOT EXISTS chat_target ON chat_messages(chat_type,target_id,id);
-      PRAGMA user_version = 3;`)
+      `)
+            if (this.layoutVersion === 4) createLegacySections(this.db)
+            if (
+                version === 5 &&
+                !this.db.prepare("SELECT 1 FROM pragma_table_info('players') WHERE name='layout_version'").get()
+            )
+                throw Error('Experimental v5 layout detected. Export with its original version before import.')
+            if (this.layoutVersion === 5 && version === 0) createLayout(this.db)
+            if (version === 5) {
+                createHistoryIndex(this.db)
+                ensureLayoutColumns(this.db)
+            }
+            if (version !== this.layoutVersion) this.db.pragma('user_version = ' + this.layoutVersion)
         })()
+        this.#sections =
+            this.layoutVersion === 5
+                ? new CombatLayout(this.db, (id) => this.pending.has(id))
+                : new PlayerSections(this.db)
         this.accountByOpen = this.db.prepare('SELECT * FROM accounts WHERE open_id=?')
         this.playerById = this.db.prepare('SELECT state,revision FROM players WHERE account_id=?')
         this.playerExistence = this.db.prepare('SELECT 1 AS found FROM players WHERE account_id=?')
-        this.savePlayer = this.db.prepare(
-            'UPDATE players SET state=?,revision=revision+1,updated_at=? WHERE account_id=?',
+        this.#sql = playerWriter(this.db, this.#sections.write, (id, revision) =>
+            this.#checkRevisions([{ id, revision }]),
         )
-        this.log = this.db.prepare('INSERT INTO request_log(account_id,message_id,status,created_at) VALUES(?,?,?,?)')
+        this.savePlayer = this.#sql.savePlayer
+        this.log = this.#sql.log
         this.failedRequest = this.db.prepare(
             `SELECT 1 FROM request_log WHERE account_id=? AND message_id=? AND status='error:${ErrorCode.InvalidArgument}' AND created_at>=? ORDER BY id DESC LIMIT 1`,
         )
@@ -44,19 +403,29 @@ export class Store {
         this.savedReadTokens = new Map()
         this.pendingReadTokens = new WeakMap()
         this.readSnapshots = new WeakMap()
-        this.flushTimer = setInterval(() => {
-            try {
-                this.flushPending()
-            } catch (error) {
-                console.warn(`Deferred player flush: ${error.message}`)
-            }
-        }, flushIntervalMs)
+        this.flushTimer = setInterval(() => this.#flushTick(), flushIntervalMs)
         this.flushTimer.unref()
     }
-    login(openId, factory) {
+    async #flushTick() {
+        if (this.#flight) return
+        if (
+            this.#conflicts.size &&
+            this.pending.size &&
+            Array.from(this.pending.keys()).every((id) => this.#conflicts.has(id))
+        )
+            return
+        try {
+            await this.flushDeferred()
+        } catch (error) {
+            console.warn(`Deferred player flush: ${error.message}`)
+        }
+    }
+    login(openId, factory, { identityOnly = false } = {}) {
+        if (this.#flight?.direct) this.#finishFlush()
         if (typeof openId !== 'string' || !openId.trim() || Buffer.byteLength(openId) > 128)
             throw Error('Invalid open_id')
-        return this.db
+        let verified
+        const result = this.db
             .transaction(() => {
                 let account = this.accountByOpen.get(openId)
                 if (!account) {
@@ -65,13 +434,32 @@ export class Store {
                             .lastInsertRowid,
                     )
                     account = { id, open_id: openId }
+                    const initial = this.#snapshot(id, factory(id, openId), 0)
                     this.db
                         .prepare('INSERT INTO players(account_id,state,updated_at) VALUES(?,?,?)')
-                        .run(id, JSON.stringify(factory(id, openId)), Date.now())
+                        .run(id, initial.json, Date.now())
+                    this.#sections.write(id, initial.changes)
                 }
-                return { id: account.id, ...this.load(account.id) }
+                const id = account.id
+                if (!identityOnly || this.layoutVersion !== 5) return { id, ...this.load(id) }
+                this.#assertWritable(id)
+                if (!this.pending.has(id)) {
+                    const row = this.playerById.get(id)
+                    if (!row) throw Error('Player not found')
+                    if (!this.#sections.verifiedLogin(id, row.revision)) {
+                        verified = this.#sections.validateLogin(id, row)
+                    }
+                }
+                return { id }
             })
             .immediate()
+        // Login and EnterGame only consume the ID. Publish the checked row
+        // index after commit, never the caller's mutable decoded state.
+        if (verified && !this.db.inTransaction) {
+            verified.loginVerified = true
+            this.#sections.publish(result.id, verified.revision, verified)
+        }
+        return result
     }
     // Opaque cache keys, not SQL revisions: deferred records deliberately keep
     // their saved revision until flush. Tokens never retain a large old state.
@@ -82,28 +470,239 @@ export class Store {
         if (!tokens.has(key)) tokens.set(key, Symbol('player-read-version'))
         return tokens.get(key)
     }
+    #history
+    historySource(id) {
+        if (this.layoutVersion !== 5 || this.pending.has(id) || this.db.inTransaction) return
+        this.#history ??= historyReader(this.db)
+        return this.#history.bind(null, id, this.#sections.historyToken(id) ?? this.readCacheToken(id))
+    }
+    mailboxSource(id, history) {
+        if (this.pending.has(id) || this.db.inTransaction) return
+        return this.#sections.mailboxSource?.(id, history)
+    }
     hasPlayer(id) {
         return !!this.playerExistence.get(id)
     }
     load(id) {
+        if (this.#flight?.direct === id) this.#finishFlush()
         const pending = this.pending.get(id)
         if (pending) return { state: structuredClone(pending.state), revision: pending.revision }
         const row = this.playerById.get(id)
         if (!row) throw Error('Player not found')
-        return { state: JSON.parse(row.state), revision: row.revision }
+        return { state: this.#decode(id, row), revision: row.revision }
+    }
+    #presenceSnapshot(id, draft, connection, staged, idleClock, calendar = false) {
+        let admission = false
+        if (calendar) {
+            if (!draft.unchanged(calendarFields, true)) return
+        } else {
+            const changes = draft.changesWithin?.(presenceFields, admissionBranches)
+            if (!changes) return
+            admission = changes.has('combat')
+            if (admission && staged) return
+        }
+        const input = {
+            worldObjectAoi: readDraftField(draft.state, 'worldObjectAoi'),
+            combatEnemyPresentations: readDraftField(draft.state, 'combatEnemyPresentations'),
+        }
+        if (calendar) {
+            input.worldObjects = worldView(draft.state)
+            for (const name of ['worldDailyCollectionClock', 'battlePass'])
+                input[name] = readDraftField(draft.state, name)
+        }
+        if (admission) {
+            if (connection.resident?.header !== draft.baseline?.header) return
+            input.combat = {
+                enemyActivations: readDraftField(draft.state.combat, 'enemyActivations'),
+                nextEnemyGeneration: readDraftField(draft.state.combat, 'nextEnemyGeneration'),
+            }
+        }
+        const snap = this.#sections.packPresence(id, draft.revision, input, draft.baseline, staged, idleClock, calendar)
+        if (!snap) return
+        const live = this.#journals.get(id)
+        if (live?.revision === draft.revision) snap.journal = live.journal
+        const state = admission
+            ? this.#sections.sceneView(connection.resident.state, draft.baseline, snap)
+            : this.#sections.presenceView(draft.source, snap.index, calendar)
+        if (!state) return
+        if (idleClock)
+            state.home = { ...state.home, productionWork: snap.index.collections.get('home').value.head.productionWork }
+        snap.index.session = forkAchievementSources(draft.state, {
+            scope: connection.scope,
+            values: connection.values,
+            energy: connection.energy,
+            resident: { header: snap.index.header, state },
+        })
+        return snap
+    }
+    #stageScene(id, owner, baseline, snap, prefix) {
+        const session = snap.index?.session
+        if (
+            !owner?.resident ||
+            !session?.observation ||
+            owner.resident.header !== baseline?.header ||
+            this.deferredFull(id)
+        )
+            return
+        if (!session.resident) {
+            const journal = this.#journals.get(id)?.journal
+            if (
+                !isDeepStrictEqual(session.values, owner.values) ||
+                !isDeepStrictEqual(session.energy, owner.energy) ||
+                (journal !== snap.journal &&
+                    !(journal && snap.journal && sharesDamageJournal(journal, snap.journal)) &&
+                    !isDeepStrictEqual(journal, snap.journal))
+            )
+                return
+            const state = this.#sections.sceneView(owner.resident.state, baseline, snap)
+            if (!state) return
+            if (snap.changes.position.length || snap.changes.core.length) state.world = structuredClone(prefix.world)
+            session.resident = { header: snap.index.header, state }
+        }
+        return forkAchievementSources(session, session.resident.state, true)
+    }
+    #edit(id, query = false, managedRows = false, local = false) {
+        this.#assertWritable(id)
+        if (this.layoutVersion !== 5) return this.load(id)
+        const pending = this.pending.get(id)
+        if (pending && !query && !managedRows) return this.load(id)
+        // Only COW transactions may borrow an online image. Mutable callers
+        // (including related-player edits) still get their own decoded copy.
+        const eligible = pending?.scene || pending?.beforeMove || pending?.movementOnly
+        const owner = (!pending || eligible) && (local || query) && this.#connections.get(id)
+        const index = owner && this.#sections.onlineIndex(id)
+        const row = pending ?? index?.header ?? this.playerById.get(id)
+        if (!row) throw Error('Player not found')
+        const transaction = { revision: row.revision, managedRows, local }
+        if (eligible && index?.revision === row.revision) transaction.baseline = index
+        let source = pending?.state
+        if (!source && index?.header === row && owner.resident?.header === row && owner.revision === row.revision) {
+            transaction.baseline = index
+            source = forkAchievementSources(owner, owner.resident.state, true)
+        }
+        if (!source) {
+            source = this.#decode(id, row, query || local, transaction)
+            if (local && index?.header === row && owner.revision === row.revision)
+                owner.resident = { header: row, state: source }
+        }
+        if (query || local) Object.assign(transaction, queryDraft(source, managedRows, local), { source })
+        else {
+            transaction.state = pending ? copyWithTrackedRows(source) : source
+            if (managedRows) {
+                const world = manageWorld(transaction.state, copyDecoded),
+                    pets = managePets(transaction.state, copyDecoded)
+                transaction.projection = () => {
+                    pets?.()
+                    return world ? world() : transaction.state
+                }
+            }
+        }
+        forkAchievementSources(source, transaction.state, true)
+        if (transaction.projection) {
+            const project = transaction.projection
+            transaction.projection = () => forkAchievementSources(transaction.state, project(), true)
+        }
+        return transaction
+    }
+    // Candidate filter only. Unknown locations stay eligible for the normal
+    // scope check. No profile or connection is retained in the buckets.
+    #maps = new Map()
+    #members = new Map()
+    #leaveMap(id) {
+        if (!this.#maps.has(id)) return
+        const old = this.#maps.get(id),
+            members = this.#members.get(old)
+        members.delete(id)
+        if (!members.size) this.#members.delete(old)
+        this.#maps.delete(id)
+    }
+    #locate(id, map) {
+        if (this.#maps.get(id) === map && this.#maps.has(id)) return
+        this.#leaveMap(id)
+        this.#maps.set(id, map)
+        if (!this.#members.has(map)) this.#members.set(map, new Set())
+        this.#members.get(map).add(id)
+    }
+    *onlineOnMap(map) {
+        // A direct worker commit may become visible during a routing read.
+        const writing = this.#flight?.direct
+        for (const bucket of [map, undefined]) {
+            for (const id of this.#members.get(bucket) ?? []) if (id !== writing) yield id
+        }
+        if (this.#maps.has(writing)) yield writing
+    }
+    setOnline(id, online, token) {
+        if (this.#flight?.direct === id) this.#finishFlush()
+        if (this.layoutVersion === 5) {
+            const current = this.#connections.get(id)
+            const scope = online && token ? createHash('sha256').update(token).digest('hex') : undefined
+            if (current?.scope !== scope) {
+                const pending = this.pending.get(id)
+                if (current && pending) {
+                    delete pending.scene
+                    delete pending.beforeMove
+                    delete pending.moveAfter
+                    const state = (pending.state = { ...pending.state })
+                    if (bossTrace(state.bossBattleTrace)) delete state.bossBattleTrace
+                    if (state.combat && typeof state.combat === 'object' && !Array.isArray(state.combat)) {
+                        const combat = (state.combat = forkCombatJournal(state.combat, true))
+                        const ownsSummons = combat.summonSession === current.token
+                        if (derivedEnergy(state, current)) {
+                            delete combat.energyActorKey
+                            delete combat.energySpecs
+                        }
+                        for (const key of Object.keys(combat))
+                            if (
+                                key !== 'breakDamageElements' &&
+                                connectionField(key, combat[key], current.scope, ownsSummons)
+                            )
+                                delete combat[key]
+                    }
+                }
+                this.savedReadTokens.delete(id)
+                if (scope) this.#connections.set(id, { scope, token })
+                else this.#connections.delete(id)
+                // Warm one idle worker outside the login callback. Its SQLite
+                // connection remains unopened until the first real batch.
+                if (scope && !current && this.#connections.size === 1 && !this.#writer && !this.db.memory) {
+                    setImmediate(() => {
+                        if (!this.db.open || !this.#connections.size || this.#writer) return
+                        try {
+                            this.#writerThread()
+                        } catch (error) {
+                            console.warn('Player writer warmup: ' + error.message)
+                        }
+                    }).unref()
+                }
+            }
+        }
+        this.#sections.setOnline?.(id, online)
+        if (this.layoutVersion === 5) {
+            const pending = this.pending.get(id)
+            if (online)
+                this.#locate(id, pending ? pending.state.world?.map_id : indexedMap(this.#sections.onlineIndex(id)))
+            else this.#leaveMap(id)
+        }
+        if (!online) this.#flushed.delete(id)
     }
     #savedRow(id) {
         if (!this.db.inTransaction) {
-            const row = this.#flushed.get(id)
+            const row = this.#sections.onlineRow?.(id) ?? this.#flushed.get(id)
             if (row) return row
         }
         return this.playerById.get(id)
+    }
+    #sceneRead(id, row) {
+        const owner = this.#connections.get(id)
+        if (owner?.observation && owner.resident?.header === row && owner.revision === row.revision)
+            return forkAchievementSources(owner, owner.resident.state, true)
     }
     // Trusted synchronous queries must not mutate this borrowed state. In-memory
     // movement/combat can be read without cloning or scheduling a database write.
     // A cacheKey opts a live owner into reusing an unchanged SQL snapshot;
     // time-dependent predicates must still execute on every read.
     read(id, fn, { cacheKey } = {}) {
+        if (this.#flight?.direct === id) this.#finishFlush()
         const pending = this.pending.get(id)
         let state
         if (pending) {
@@ -116,7 +715,9 @@ export class Store {
             else {
                 const row = this.#savedRow(id)
                 if (!row) throw Error('Player not found')
-                state = JSON.parse(row.state)
+                state =
+                    (cacheKey && this.#sceneRead(id, row)) ||
+                    this.#decode(id, row, true, cacheKey ? { sessionRead: true } : undefined)
                 // Opt-in snapshots belong to their live owner, not a global
                 // profile cache. Only trusted read-only callbacks may borrow them.
                 if (cacheKey) this.readSnapshots.set(cacheKey, { id, token, state })
@@ -145,32 +746,39 @@ export class Store {
                 current.state,
             'Invalid cultivation rank projection',
         )
-        const rows = this.db
-            .prepare(
-                "SELECT account_id,json_type(state,'$.cultRankProgress') AS fact_type,json_quote(json_extract(state,'$.cultRankProgress')) AS facts FROM players ORDER BY account_id",
-            )
-            .all()
+        const rows = this.#sections.rankReader
+            ? this.#sections.rankReader()
+            : this.db
+                  .prepare(
+                      "SELECT account_id,json_type(state,'$.cultRankProgress') AS fact_type,json_quote(json_extract(state,'$.cultRankProgress')) AS facts FROM players ORDER BY account_id",
+                  )
+                  .all()
         const result = new Map()
+        let found = false
         for (const row of rows) {
             const id = row.account_id
+            if (id === current.id) found = true
             reject(Number.isSafeInteger(id) && id > 0, 'Invalid cultivation rank account')
             const value =
                 id === current.id
                     ? current.state.cultRankProgress
                     : this.pending.has(id)
                       ? this.pending.get(id).state.cultRankProgress
-                      : row.fact_type === null
-                        ? undefined
-                        : JSON.parse(row.facts)
+                      : row.read
+                        ? row.read()
+                        : row.fact_type === null
+                          ? undefined
+                          : JSON.parse(row.facts)
             const projected = project(value, id)
             reject(!projected?.then, 'Asynchronous cultivation rank projection is forbidden')
             if (projected !== null && projected !== undefined) result.set(id, projected)
         }
-        reject(
-            rows.some((r) => r.account_id === current.id),
-            'Cultivation rank player unavailable',
-        )
+        reject(found, 'Cultivation rank player unavailable')
         return result
+    }
+    recordFailure(id, messageId, status, at) {
+        this.#finishFlush()
+        this.log.run(id, messageId, status, at)
     }
     hasFailedRequestAfter(id, messageId, sinceMs) {
         return !!this.failedRequest.get(id, messageId, sinceMs)
@@ -179,7 +787,7 @@ export class Store {
         return this.db
             .prepare(
                 `SELECT max(1,coalesce(max(room),1)) AS count FROM (
-    SELECT CAST(json_extract(state,'$.chatWorldRoom') AS INTEGER) AS room FROM players
+    SELECT ${this.layoutVersion === 5 ? 'chat_room' : "CAST(json_extract(state,'$.chatWorldRoom') AS INTEGER)"} AS room FROM players
     UNION ALL SELECT CAST(target_id AS INTEGER) FROM chat_messages WHERE chat_type=2
   ) WHERE room BETWEEN 1 AND 4294967295`,
             )
@@ -200,44 +808,167 @@ export class Store {
             this.commitHook = undefined
         }
     }
-    transact(id, messageId, fn, { defer = false, fork, persistWhen, logDeferred = false, skipUnchanged = false } = {}) {
+    deferredFull(id) {
+        return this.pending.size >= this.#pendingLimit && !this.pending.has(id)
+    }
+    requiresDrain(id, logDeferred = true) {
+        const prior = this.pending.get(id)
+        return !!(prior && (prior.retryRequired || (logDeferred && prior.logs?.length >= 256)))
+    }
+    waitingForCommit(id) {
+        return !!this.#flight && (this.#flight.direct === id || !!this.#flight.commits?.has(id))
+    }
+    transact(
+        id,
+        messageId,
+        fn,
+        {
+            defer = false,
+            fork,
+            persistWhen,
+            logDeferred = false,
+            skipUnchanged = false,
+            commitOwner,
+            managedRows,
+            movementOnly,
+            achievementSources = false,
+            local = false,
+            asyncCommit = true,
+            observation,
+        } = {},
+    ) {
+        // Releasing a savepoint cannot acknowledge pending generations.
+        // Related accounts must join this unit of work through editPlayer.
+        if (this.layoutVersion === 5 && this.db.inTransaction) throw Error('Cannot start a nested player transaction')
         if (this.commitHook && (defer || skipUnchanged || this.commitHook.id !== id))
             throw Error('Administrative operation requires its target durable transaction')
         if (defer) {
+            if (this.waitingForCommit(id)) this.#finishFlush()
+            this.#assertWritable(id)
+            // Do not run the next callback if saving its acknowledged prefix
+            // fails. Retrying the callback could repeat RNG or external effects.
+            if (this.requiresDrain(id, logDeferred)) {
+                this.#drain(id)
+            }
+            if (this.deferredFull(id))
+                throw Object.assign(Error('Deferred player queue full'), { code: ErrorCode.SysBusy })
             const pending = this.pending.get(id),
                 row = pending ? null : this.#savedRow(id)
             if (!pending && !row) throw Error('Player not found')
-            const base = pending?.state ?? JSON.parse(row.state),
+            const base =
+                    pending?.state ??
+                    (movementOnly && fork ? this.#sceneRead(id, row) : undefined) ??
+                    this.#decode(id, row, true),
                 revision = pending?.revision ?? row.revision
-            const state = fork ? fork(base) : structuredClone(base),
+            const localDraft = local ? queryDraft(base, managedRows, true) : undefined
+            const state = localDraft?.state ?? (fork ? fork(base) : structuredClone(base))
+            if (localDraft) forkAchievementSources(base, state, true)
+            if (!fork && achievementSources) forkAchievementSources(base, state, true)
+            const finishSources = achievementSources
+                ? localDraft
+                    ? watchAchievementWrites(state, base, localDraft.borrowed, achievementSources)
+                    : watchAchievementWrites(state)
+                : undefined
+            let result
+            try {
                 result = fn(state)
-            if (result?.then) throw Error('Asynchronous player transaction is forbidden')
-            const previousLogs = pending?.logs ?? []
-            if (persistWhen?.(state, base)) {
-                this.db
-                    .transaction(() => {
-                        this.savePlayer.run(JSON.stringify(state), Date.now(), id)
-                        for (const entry of previousLogs) this.log.run(id, entry.messageId, 'ok', entry.createdAt)
-                        this.log.run(id, messageId, 'ok', Date.now())
-                    })
-                    .immediate()
-                this.pending.delete(id)
-                this.savedReadTokens.delete(id)
-            } else {
-                const logs = logDeferred
-                    ? [...previousLogs, { messageId, createdAt: Date.now() }].slice(-256)
-                    : previousLogs
-                this.pending.set(id, { state, revision, ...(logs.length ? { logs } : {}) })
+            } finally {
+                finishSources?.()
             }
-            if (!pending) this.#flushed.delete(id)
+            if (result?.then) throw Error('Asynchronous player transaction is forbidden')
+            if (persistWhen?.(state, base)) {
+                // A durable edge was discovered after the synchronous handler.
+                // Keep its private draft off the published generation. Finish
+                // it before waking queued readers; never rerun the handler.
+                const commit = () => {
+                    const previousLogs = this.pending.get(id)?.logs ?? []
+                    const committed = this.db
+                        .transaction(() => {
+                            const snap = this.#snapshot(
+                                id,
+                                localDraft ? localDraft.projection() : state,
+                                pending?.revision ?? revision,
+                            )
+                            this.#sql.save(id, pending?.revision ?? revision, snap)
+                            this.#sql.audit(id, previousLogs, messageId)
+                            return snap
+                        })
+                        .immediate()
+                    this.pending.delete(id)
+                    this.savedReadTokens.delete(id)
+                    this.#flushed.delete(id)
+                    if (committed && !this.db.inTransaction) {
+                        const next = (pending?.revision ?? revision) + 1
+                        this.#publish(id, next, committed.journal, committed.index)
+                        retainSnapshot(this.#flushed, id, next, committed)
+                    }
+                }
+                if (commitOwner && this.#flight && this.layoutVersion === 5) {
+                    const ticket = Promise.withResolvers()
+                    const commits = (this.#flight.commits ??= new Map())
+                    commits.set(id, () => {
+                        try {
+                            if (!commitOwner())
+                                throw Object.assign(Error('Player connection replaced before commit'), {
+                                    code: ErrorCode.PlayerNotOnline,
+                                })
+                            commit()
+                            ticket.resolve(result)
+                        } catch (error) {
+                            ticket.reject(error)
+                        }
+                    })
+                    return ticket.promise
+                }
+                this.#finishFlush()
+                commit()
+            } else {
+                const previousLogs = pending?.logs ?? []
+                const logs = logDeferred ? [...previousLogs, { messageId, createdAt: Date.now() }] : previousLogs
+                const saved = localDraft ? forkAchievementSources(state, localDraft.projection(true), true) : state
+                const draft = { state: saved, revision, ...(logs.length ? { logs } : {}) }
+                // A mixed generation can never become position-only just
+                // because the final packet happened to be movement.
+                if (this.layoutVersion === 5 && movementOnly && movementOnly(state, base)) {
+                    if (!pending || pending.movementOnly) draft.movementOnly = true
+                    // While the writer owns the prefix, carry only its identity.
+                    // A mixed edit drops the hint. Failure retains the full draft.
+                    else if (pending.moveAfter) draft.moveAfter = pending.moveAfter
+                    else if (pending.scene || pending.beforeMove) {
+                        if (this.#flight) draft.moveAfter = this.readCacheToken(id)
+                        else draft.beforeMove = pending.scene ?? pending.beforeMove
+                    }
+                }
+                this.#enqueue(id, draft)
+            }
             return result
         }
-        const related = new Map()
-        let unchanged = false
+        this.#finishFlush()
+        const related = new Map(),
+            published = new Map()
+        const background =
+            asyncCommit &&
+            local &&
+            commitOwner &&
+            this.layoutVersion === 5 &&
+            !this.db.memory &&
+            !this.commitHook &&
+            this.#connections.has(id)
+        if (background) this.#totalChanges ??= this.db.prepare('SELECT total_changes()').pluck()
+        if (background && this.requiresDrain(id)) this.#drain(id)
+        let unchanged = false,
+            prepared,
+            staged,
+            cleanIndex,
+            checkedState,
+            committed
         const result = this.db
             .transaction(() => {
-                const { state } = this.load(id)
-                const previous = skipUnchanged ? JSON.stringify(state) : null
+                const writes = background && this.#totalChanges.get()
+                const primary = this.#edit(id, skipUnchanged, managedRows, local)
+                const { state } = primary
+                if (!achievementSources) invalidateAchievementSources(state)
+                const previous = skipUnchanged && !primary.unchanged ? JSON.stringify(state) : null
                 // Rare social operations may update another account. Borrow no
                 // live pending state, and publish neither account before the
                 // caller finishes encoding every response/notification.
@@ -245,44 +976,151 @@ export class Store {
                     if (!Number.isSafeInteger(peer) || peer < 1 || peer > 0xffffffff)
                         throw Error('Invalid related player')
                     if (peer === id) return state
-                    if (!related.has(peer)) related.set(peer, this.load(peer).state)
-                    return related.get(peer)
+                    if (!related.has(peer)) {
+                        const draft = this.#edit(peer)
+                        // A peer is outside the primary request's write barriers.
+                        // Its next observation must establish a new full baseline.
+                        invalidateAchievementSources(draft.state)
+                        related.set(peer, draft)
+                    }
+                    return related.get(peer).state
                 }
-                const result = fn(state, { editPlayer })
+                const owner = observation && this.#connections.get(id)
+                const prior = this.pending.get(id)
+                let prefix = prior?.scene
+                if (owner && primary.baseline && (prior?.beforeMove || prior?.movementOnly))
+                    prefix = this.#sections.packMovement(id, primary.revision, prior.state.world, prior.beforeMove)
+                const stamp = prior
+                    ? prefix && (prior.movementOnly ? owner?.observation : prefix.index.session?.observation)
+                    : owner?.observation
+                const observed =
+                    !!owner && owner.revision === primary.revision && observation.reuse(stamp, primary.source)
+                const finishSources =
+                    achievementSources && !observed
+                        ? watchAchievementWrites(state, primary.source, primary.borrowed, achievementSources)
+                        : undefined
+                let result
+                try {
+                    result = fn(state, { editPlayer, observed })
+                } finally {
+                    finishSources?.()
+                }
                 if (result?.then) throw Error('Asynchronous player transaction is forbidden')
-                const serialized = JSON.stringify(state)
                 // Opt-in queries still run every observer and encode all wire
                 // output. Only a truly unchanged private draft can avoid the
                 // player write and success log. Related-account edits remain
                 // conservatively durable even when the main draft is equal.
-                if (skipUnchanged && related.size === 0 && serialized === previous) {
+                if (
+                    skipUnchanged &&
+                    !(observed && observation.idleClock) &&
+                    related.size === 0 &&
+                    (primary.unchanged ? primary.unchanged() : JSON.stringify(state) === previous)
+                ) {
                     unchanged = true
+                    cleanIndex = primary.baseline
+                    if (achievementSources) checkedState = state
                     return result
                 }
-                this.savePlayer.run(serialized, Date.now(), id)
-                for (const entry of this.pending.get(id)?.logs ?? [])
-                    this.log.run(id, entry.messageId, 'ok', entry.createdAt)
-                this.log.run(id, messageId, 'ok', Date.now())
-                for (const [peer, draft] of related) {
-                    this.savePlayer.run(JSON.stringify(draft), Date.now(), peer)
-                    for (const entry of this.pending.get(peer)?.logs ?? [])
-                        this.log.run(peer, entry.messageId, 'ok', entry.createdAt)
-                    this.log.run(peer, messageId, 'ok', Date.now())
+                const ids = [id, ...related.keys()]
+                for (const peer of related.size ? ids.slice().sort((a, b) => a - b) : ids) {
+                    const draft = peer === id ? primary : related.get(peer)
+                    const clock = observed && peer === id ? observation.idleClock : undefined
+                    // Observers have already run. A first AOI/calendar change
+                    // can also use domain codecs after the private draft proves
+                    // every other domain unchanged; a prior observation is not
+                    // a prerequisite for this persistence-only optimization.
+                    let snap =
+                        owner &&
+                        !related.size &&
+                        primary.baseline &&
+                        primary.unchanged &&
+                        this.#presenceSnapshot(peer, draft, owner, prefix, clock, !!observation.calendar)
+                    if (!snap) {
+                        if (clock) draft.state.home.productionWork.settledAt = clock
+                        snap = this.#snapshot(
+                            peer,
+                            draft.projection ? draft.projection() : draft.state,
+                            draft.revision,
+                            draft.baseline,
+                        )
+                    }
+                    if (
+                        owner &&
+                        !related.size &&
+                        primary.baseline &&
+                        snap.index?.session &&
+                        observation.clean(snap, primary.baseline, prefix)
+                    )
+                        snap.index.session.observation = observation.key
+                    // Direct SQL (including sequence allocation) and peer edits
+                    // must commit with the handler on this same connection.
+                    if (background && !related.size && !state.sharedTeamRun && this.#totalChanges.get() === writes) {
+                        const logs = [...(this.pending.get(id)?.logs ?? []), { messageId, createdAt: Date.now() }]
+                        prepared = { id, revision: draft.revision, logs, ...snap }
+                        if (!observation?.calendar)
+                            staged = this.#stageScene(id, owner, primary.baseline, prepared, prior?.state)
+                        return result
+                    }
+                    this.#sql.save(peer, draft.revision, snap)
+                    published.set(peer, [draft.revision + 1, snap.journal, snap.index])
+                    if (!related.size && !this.commitHook) committed = snap
                 }
+                for (const peer of ids) this.#sql.audit(peer, this.pending.get(peer)?.logs, messageId)
                 if (this.commitHook) {
                     if (++this.commitHook.calls !== 1) throw Error('Multiple administrative commits are forbidden')
                     this.commitHook.hook(result)
                 }
                 return result
             })
-            .immediate()
+            [background ? 'deferred' : 'immediate']()
+        if (prepared) {
+            if (!commitOwner())
+                throw Object.assign(Error('Player connection replaced before commit'), {
+                    code: ErrorCode.PlayerNotOnline,
+                })
+            if (staged) {
+                this.#enqueue(id, { state: staged, revision: prepared.revision, logs: prepared.logs, scene: prepared })
+                return result
+            }
+            // The private generation is never visible through pending. Keep the
+            // original pending prefix intact until the worker commits both.
+            const job = { direct: id, rows: [prepared], ...Promise.withResolvers() }
+            this.#sendFlush(job)
+            this.#flight = job
+            return job.promise.then(() => result)
+        }
+        // Read-only transactions can seed the same immutable index as load().
+        // Never publish from a savepoint or overwrite a pending generation.
+        if (cleanIndex && !this.db.inTransaction) this.#sections.publish(id, cleanIndex.revision, cleanIndex)
+        if (checkedState && !this.db.inTransaction) {
+            const pending = this.pending.get(id)
+            const connection = this.#connections.get(id)
+            if (pending) forkAchievementSources(checkedState, pending.state, true)
+            else if (connection) forkAchievementSources(checkedState, connection)
+        }
+        if (!this.db.inTransaction) for (const [peer, detail] of published) this.#publish(peer, ...detail)
         if (!unchanged)
             for (const peer of [id, ...related.keys()]) {
                 this.pending.delete(peer)
                 this.savedReadTokens.delete(peer)
                 this.#flushed.delete(peer)
             }
+        if (committed && !this.db.inTransaction) retainSnapshot(this.#flushed, id, published.get(id)[0], committed)
         return result
+    }
+    #enqueue(id, draft) {
+        const first = !this.pending.has(id)
+        this.pending.set(id, draft)
+        if (this.#maps.has(id)) this.#locate(id, draft.state.world?.map_id)
+        if (!first) return
+        this.#flushed.delete(id)
+        if (this.pending.size * 2 >= this.#pendingLimit && !this.#flight && !this.#scheduled) {
+            this.#scheduled = true
+            queueMicrotask(() => {
+                this.#scheduled = false
+                if (this.db.open && this.pending.size * 2 >= this.#pendingLimit) this.#flushTick()
+            })
+        }
     }
     nextSequence(name, max = 0xffffffff) {
         if (!this.db.inTransaction) throw Error('Sequence allocation requires a transaction')
@@ -293,13 +1131,34 @@ export class Store {
         if (!row) throw Error('Sequence exhausted')
         return row.value
     }
+    #basicBatch
+    // Only trusted synchronous profile readers may borrow pending fields.
+    readBasics(ids, project) {
+        const values = new Map(),
+            saved = []
+        for (const id of ids) {
+            const current = this.pending.get(id)
+            if (current) values.set(id, current.state.player?.basic_info)
+            else saved.push(id)
+        }
+        if (saved.length) {
+            this.#basicBatch ??= this.db.prepare(
+                `SELECT account_id,state,${profileColumns} FROM players WHERE account_id IN (SELECT value FROM json_each(?))`,
+            )
+            for (const row of this.#basicBatch.all(JSON.stringify(saved))) values.set(row.account_id, coreBasic(row))
+        }
+        for (const id of ids) if (values.has(id)) project(values.get(id), id)
+    }
     publicProfiles(excludeId, limit = 20) {
         if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw Error('Invalid profile limit')
 
         return this.db
-            .prepare('SELECT state FROM players WHERE account_id<>? ORDER BY updated_at DESC,account_id LIMIT ?')
+            .prepare(
+                `SELECT state${this.layoutVersion === 5 ? ',' + profileColumns : ''} FROM players WHERE account_id<>? ORDER BY updated_at DESC,account_id LIMIT ?`,
+            )
             .all(excludeId, limit)
             .map((row) => {
+                if (this.layoutVersion === 5) return coreProfile(row)
                 const state = JSON.parse(row.state),
                     basic = state.player.basic_info
                 return publicProfile(basic)
@@ -340,34 +1199,337 @@ export class Store {
             )
             .get(peer, String(account), readOrder).n
     }
+    // Only one batch may be outstanding. Keep the live drafts readable;
+    // subsequent deferred requests fork them without waiting for SQLite.
+    #writer
+    #flight
+    #sequence = 0
+    #failureOrder = 0
+    #retryTurn = false
+    get activeFlush() {
+        return this.#flight?.promise
+    }
+    // Resume and re-check ownership in the same turn as the synchronous edit.
+    // Failed batches retain their drafts; the normal revision checks still apply.
+    async afterFlush(operation) {
+        if (this.layoutVersion === 5) while (this.#flight) await this.#flight.promise.catch(() => {})
+        return operation()
+    }
+    // Local diagnostic only. Never serialize the active batch a second time
+    // in normal operation or traverse a live draft to estimate its size.
+    storageStats() {
+        const rows = this.#flight?.rows ?? []
+        let changedRows = 0,
+            auditRows = 0
+        for (const { changes, logs } of rows) {
+            // One logical player row and one commit receipt per account.
+            changedRows +=
+                2 +
+                (this.layoutVersion === 5
+                    ? changes.rows.length + changes.collections.length
+                    : Object.keys(changes).length)
+            auditRows += logs.length
+        }
+        const histories = []
+        let offlineEntries = 0
+        for (const [id, { journal, epoch, revision }] of this.#journals) {
+            const entries = journalCount(journal),
+                online = this.#sections.isOnline?.(id) ?? false
+            if (!online) offlineEntries += entries
+            histories.push({ id, epoch, revision, entries, online })
+        }
+        return {
+            cache: this.#sections.cacheStats?.(),
+            pendingAccounts: this.pending.size,
+            pendingLimit: this.layoutVersion === 5 ? this.#pendingLimit : null,
+            preparationFailures: Array.from(this.pending)
+                .filter(([, p]) => p.prepareFailed)
+                .map(([id]) => id),
+            frozenAccounts: [...this.#conflicts.keys()],
+            constraintFailures: Array.from(this.pending)
+                .filter(([, p]) => p.constraintOrder)
+                .map(([id]) => id),
+            committedJournals: { histories, offlineEntries },
+            inFlight: {
+                preparing: this.#flight?.queue?.length ?? 0,
+                accounts: rows.length,
+                changedRows,
+                auditRows,
+                serializedBytes: rows.length ? serialize(writerRows(rows)).byteLength : 0,
+            },
+        }
+    }
+    flushDeferred() {
+        if (this.#flight) return this.#flight.promise
+        if (this.db.memory || !this.pending.size) {
+            this.flushPending()
+            return Promise.resolve()
+        }
+        if (this.db.inTransaction) throw Error('Cannot schedule a nested player flush')
+        // Pin this generation before yielding. A later edit or reconnect
+        // must not change its payload, audit prefix or connection scope.
+        let queue = [],
+            isolated
+        for (const [id, draft] of this.pending) {
+            if (this.#conflicts.has(id)) continue
+            const row = {
+                id,
+                state: draft.state,
+                scene: draft.scene,
+                beforeMove: draft.beforeMove,
+                movementOnly: draft.movementOnly,
+                revision: draft.revision,
+                logs: draft.logs ?? [],
+                token: this.readCacheToken(id),
+                connection: this.#connections.get(id) ?? null,
+            }
+            if (!draft.constraintOrder) queue.push(row)
+            else if (!isolated || draft.constraintOrder < this.pending.get(isolated.id).constraintOrder) isolated = row
+        }
+        // Each retry is a new atomic batch. Alternate healthy work with
+        // the oldest constrained owner so neither can starve the other.
+        if (isolated && (!queue.length || this.#retryTurn)) queue = [isolated]
+        this.#retryTurn = !!isolated && queue[0] !== isolated
+        if (!queue.length) return Promise.reject(this.#conflicts.get(this.pending.keys().next().value))
+        const job = { queue: queue.reverse(), rows: [], ...Promise.withResolvers() }
+        this.#flight = job
+        this.#prepare(job, this.layoutVersion !== 5 || queue.length === 1)
+        return job.promise
+    }
+    #prepare(job, synchronous) {
+        const { queue, rows } = job
+        const deadline = synchronous ? Infinity : performance.now() + 3
+        try {
+            for (let i = 0; queue.length; i++) {
+                if (!synchronous && i && (i >= 4 || performance.now() >= deadline)) {
+                    job.resume = setImmediate(() => this.#prepare(job, false))
+                    return
+                }
+                const draft = queue.pop()
+                const { id, revision, logs, token, connection } = draft
+                try {
+                    rows.push({
+                        id,
+                        revision,
+                        logs,
+                        token,
+                        ...this.#pendingSnapshot(id, draft, connection),
+                    })
+                } catch (error) {
+                    const current = this.pending.get(id)
+                    if (this.layoutVersion !== 5 || !current) throw error
+                    current.retryRequired = true
+                    if (!current.prepareFailed) {
+                        current.prepareFailed = true
+                        throw error
+                    }
+                    job.failure ??= error
+                }
+            }
+            if (!rows.length) throw job.failure
+            delete job.queue
+            this.#sendFlush(job)
+        } catch (error) {
+            if (this.layoutVersion !== 5) {
+                this.#flight = undefined
+                throw error
+            }
+            this.#completeFlush(job, error)
+        }
+    }
+    #writerThread() {
+        if (!this.#writer) {
+            const writer = new Worker(new URL('./store-writer.js', import.meta.url), {
+                workerData: path.resolve(this.db.name),
+                execArgv: [],
+            })
+            this.#writer = writer
+            writer.on('message', ({ seq, error }) => {
+                if (this.#flight?.seq === seq) this.#finishFlush(error)
+            })
+            writer.on('error', (error) => console.warn('Player writer: ' + error.message))
+            writer.on('exit', () => {
+                if (this.#writer !== writer) return
+                this.#writer = undefined
+                const job = this.#flight
+                if (!job?.status) return
+                // A lost acknowledgement must match this exact batch, not just a revision.
+                if (!Atomics.load(job.status, 0)) {
+                    let committed = false
+                    try {
+                        committed = batchCommitted(this.db, job.rows, job.batchId, this.layoutVersion === 5, job.direct)
+                    } catch (error) {
+                        console.warn('Player batch verification: ' + error.message)
+                    }
+                    Atomics.store(job.status, 0, committed ? 1 : -1)
+                }
+                this.#finishFlush('Player writer exited')
+            })
+            writer.unref()
+        }
+        return this.#writer
+    }
+    #sendFlush(job) {
+        const status = new Int32Array(new SharedArrayBuffer(8))
+        const writer = this.#writerThread()
+        const seq = ++this.#sequence,
+            batchId = randomUUID()
+        writer.postMessage({ batchId, rows: writerRows(job.rows), direct: job.direct, status, seq })
+        writer.ref()
+        Object.assign(job, { batchId, status, seq })
+    }
+    // Synchronous commits and shutdown must see the previous batch outcome
+    // before they read revisions or append logs. No SQLite lock may be held here.
+    #finishFlush(error) {
+        const job = this.#flight
+        if (!job) return
+        if (job.commits && this.db.inTransaction) throw Error('Cannot finish queued commits inside a transaction')
+        if (job.queue) {
+            if (this.db.inTransaction) throw Error('Cannot wait for a player flush inside a transaction')
+            clearImmediate(job.resume)
+            this.#prepare(job, true)
+            if (this.#flight !== job) return
+        }
+        if (!Atomics.load(job.status, 0)) {
+            if (this.db.inTransaction) throw Error('Cannot wait for a player flush inside a transaction')
+            if (Atomics.wait(job.status, 0, 0, 10000) === 'timed-out') throw Error('Player flush did not finish')
+        }
+        this.#writer?.unref()
+        this.#completeFlush(job, error)
+    }
+    #completeFlush(job, error) {
+        this.#flight = undefined
+        const failure = job.status ? this.#acknowledge(job, error) : error
+        if (job.commits) for (const commit of job.commits.values()) commit()
+        if (failure) job.reject(failure)
+        else job.resolve()
+    }
+    #acknowledge(job, error) {
+        if (Atomics.load(job.status, 0) !== 1) {
+            const failed = job.rows[Atomics.load(job.status, 1) - 1]
+            if (!job.direct && failed && this.pending.has(failed.id))
+                this.pending.get(failed.id).constraintOrder = ++this.#failureOrder
+            for (const { id } of job.rows) {
+                const pending = this.pending.get(id)
+                if (!job.direct && pending) pending.retryRequired = true
+            }
+            try {
+                this.#checkRevisions(job.rows)
+            } catch (e) {
+                console.warn('Player revision check failed: ' + e.message)
+            }
+            return Error(error || 'Deferred player write failed')
+        }
+        if (job.direct) this.#flushed.delete(job.direct)
+        else this.#flushed.clear()
+        for (const row of job.rows) {
+            const { id, revision, logs, token, journal, index } = row
+            const pending = this.pending.get(id)
+            const newer = !job.direct && pending && this.readCacheToken(id) !== token
+            this.#publish(id, revision + 1, journal, index, newer ? pending : undefined)
+            this.savedReadTokens.delete(id)
+            if (job.direct) {
+                this.pending.delete(id)
+                retainSnapshot(this.#flushed, id, revision + 1, row)
+                continue
+            }
+            if (!pending) continue
+            pending.revision = revision + 1
+            if (newer && pending.moveAfter === token) {
+                delete pending.moveAfter
+                pending.movementOnly = true
+            }
+            if (!newer) {
+                this.pending.delete(id)
+                retainSnapshot(this.#flushed, id, revision + 1, row)
+            } else if (logs.length && pending.logs) {
+                const saved = new Set(logs)
+                pending.logs = pending.logs.filter((entry) => !saved.has(entry))
+            }
+        }
+    }
     flushPending() {
+        return this.#drain()
+    }
+    #drain(account) {
+        if (this.db.inTransaction && this.pending.size) throw Error('Cannot flush pending players inside a transaction')
+        if (this.#flight) {
+            this.#finishFlush()
+            if (!this.pending.size) return
+        }
         if (!this.pending.size) return this.#flushed.clear()
-        const flushed = new Map()
-        let remaining = 8 * 1024 * 1024 // UTF-16 code units across this batch
+        if (account !== undefined && !this.pending.has(account)) return
+        const queued = account === undefined ? this.pending : [[account, this.pending.get(account)]]
+        const flushed = new Map(),
+            published = new Map()
         this.db
             .transaction(() => {
-                for (const [id, { state, logs, revision }] of this.pending) {
-                    const json = JSON.stringify(state)
-                    const saved = this.savePlayer.run(json, Date.now(), id)
-                    if (saved.changes === 1 && flushed.size < 8 && json.length <= remaining) {
-                        flushed.set(id, { state: json, revision: revision + 1 })
-                        remaining -= json.length
-                    }
-                    for (const entry of logs ?? []) this.log.run(id, entry.messageId, 'ok', entry.createdAt)
+                const ordered =
+                    account === undefined && this.pending.size > 1 ? [...queued].sort(([a], [b]) => a - b) : queued
+                for (const [id, draft] of ordered) {
+                    const revision = draft.revision
+                    const snap = this.#pendingSnapshot(id, draft)
+                    this.#sql.save(id, revision, snap)
+                    retainSnapshot(flushed, id, revision + 1, snap)
+                    published.set(id, [revision + 1, snap.journal, snap.index])
                 }
+                for (const [id, { logs }] of queued) this.#sql.audit(id, logs)
             })
             .immediate()
-        // Never publish a nested savepoint as a committed snapshot.
-        if (!this.db.inTransaction) this.#flushed = flushed
-        else this.#flushed.clear()
-        for (const id of this.pending.keys()) this.savedReadTokens.delete(id)
-        this.pending.clear()
+        this.#flushed = flushed
+        for (const [id, detail] of published) {
+            this.#publish(id, ...detail)
+            this.savedReadTokens.delete(id)
+            this.pending.delete(id)
+        }
+    }
+    // Called after the server has stopped all request and timer producers.
+    // The active batch may cover only a prefix of the pending generations.
+    async closeAsync() {
+        clearInterval(this.flushTimer)
+        while (this.#flight || this.pending.size) await this.flushDeferred()
+        const writer = this.#writer
+        if (writer && writer.threadId !== -1) {
+            writer.ref()
+            try {
+                const status = this.#shutdownWriter()
+                await Atomics.waitAsync(status, 0, 0, 5000).value
+                if (Atomics.load(status, 0) !== 1) throw Error('Player writer did not close')
+                await writer.terminate()
+            } finally {
+                writer.unref()
+            }
+        }
+        this.#release()
+    }
+    #shutdownWriter() {
+        const status = new Int32Array(new SharedArrayBuffer(4))
+        this.#writer.postMessage({ shutdown: true, status })
+        return status
     }
     close() {
         clearInterval(this.flushTimer)
         this.flushPending()
+        // Windows must release the worker's SQLite handle before the caller
+        // can replace a closed file or release the server ownership lock.
+        if (this.#writer && this.#writer.threadId !== -1) {
+            const status = this.#shutdownWriter()
+            Atomics.wait(status, 0, 0, 5000)
+            if (Atomics.load(status, 0) !== 1) throw Error('Player writer did not close')
+        }
+        this.#release()
+    }
+    #release() {
         this.#flushed.clear()
         this.readSnapshots = new WeakMap()
+        this.#journals.clear()
+        this.#connections.clear()
+        this.#maps.clear()
+        this.#members.clear()
+        this.#sections.clear?.()
+        this.#writer?.terminate()
+        this.#writer = undefined
         this.db.close()
+        this.#lock?.close()
     }
 }

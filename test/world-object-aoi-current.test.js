@@ -5,9 +5,12 @@ import { configuration } from '../src/config.js'
 import { Tables, seedPlayer } from '../src/player.js'
 import { Protocol } from '../src/protocol.js'
 import { Store } from '../src/store.js'
+import { CombatLayout, copySceneRoot } from '../src/combat-layout.js'
+import { changedRows, publishRows } from '../src/dirty-rows.js'
 import { Game } from '../src/game.js'
 import { TaskGraphs, makeNode } from '../src/tasks.js'
 import { enemyDefinition } from '../src/enemy-state.js'
+import { WorldObjectCatalog } from '../src/world-objects.js'
 import { ErrorCode } from '../src/error-codes.js'
 import {
     resetWorldObjectAoiSession,
@@ -270,6 +273,26 @@ test('scope: ACK is not ready; current HP cache then Appear/control binds exact 
         assert.equal(consumer.controls.size, ids.length)
     }
 })
+test('scene copy keeps unrelated branches lazy and records all new appearances in one isolated map', () => {
+    const c = scope()
+    const rows = Object.freeze({})
+    publishRows(rows)
+    const unopened = () => assert.fail('opened an unrelated branch')
+    const maps = Object.freeze(Object.defineProperty({ 100: rows }, '904', { get: unopened, enumerable: true }))
+    c.state.combatEnemyPresentations = maps
+    const source = Object.defineProperty(c.state, 'coldBranch', { get: unopened, enumerable: true })
+    c.state = copySceneRoot(source)
+    createWorldObjectAoi(c, { objs: logged })
+    const next = c.state.combatEnemyPresentations
+    assert.equal(source.combatEnemyPresentations, maps)
+    assert.deepEqual(Object.keys(rows), [])
+    assert.deepEqual([...changedRows(rows, next[100])], logged)
+    assert.ok(logged.every((id) => Object.isFrozen(next[100][id])))
+    assert.equal(Object.getOwnPropertyDescriptor(next, '904').get, unopened)
+    assert.equal(Object.getOwnPropertyDescriptor(c.state, 'coldBranch').get, unopened)
+    createWorldObjectAoi(c, { objs: logged })
+    assert.equal(c.state.combatEnemyPresentations, next)
+})
 test('scope: deleting only presence retains accepted HP/death and group generations; duplicate create never heals', () => {
     const c = scope(),
         id = logged[0]
@@ -367,9 +390,9 @@ test('scope: connection reset and scene runtime expiry affect leases only; stale
     assert.throws(() => createWorldObjectAoi(c, { objs: [guid(3, 4500075, 99)] }), { code: ErrorCode.InvalidTarget })
 })
 
-function fixture(name, firstBattle = false) {
+function fixture(name, firstBattle = false, layoutVersion) {
     const protocol = new Protocol(cfg.base),
-        store = new Store(':memory:')
+        store = new Store(':memory:', { layoutVersion })
     let nowMs = 1800000000000,
         sequence = 1,
         session = {}
@@ -421,6 +444,83 @@ function fixture(name, firstBattle = false) {
     }
 }
 
+test('v5 presence reuses only a committed quiet generation and retries the same wire sequence after failure', (t) => {
+    const narrow = t.mock.method(CombatLayout.prototype, 'packPresence')
+    const f = fixture('aoi-window', false, 5),
+        id = logged[0]
+    let now = 1800000000
+    f.game.clock = () => now
+    const seen = []
+    try {
+        f.login()
+        f.store.setOnline(f.session.id, true, f.session.token)
+        const transact = f.store.transact.bind(f.store)
+        f.store.transact = (account, message, fn, options) =>
+            transact(
+                account,
+                message,
+                (s, tx) => {
+                    if (options?.observation) seen.push(tx.observed)
+                    return fn(s, tx)
+                },
+                options,
+            )
+        const add = () => f.call('TryCreateWorldObj', { objs: [id] })
+        const remove = () => f.call('TryDeleteWorldObj', { u64s: [id] })
+        add()
+        remove()
+        // Prime the online view after initial entry and its ordinary observers.
+        add()
+        remove()
+        assert(narrow.mock.calls.at(-1)?.result)
+        const restore = t.mock.method(CombatLayout.prototype, 'restore')
+        const previous = f.savedHash()
+        const encode = f.protocol.encode
+        f.protocol.encode = function (name, ...args) {
+            if (name === protocol.byName.get('SCProtoObjAppearNtf').rsp) throw Error('reject appearance')
+            return encode.call(this, name, ...args)
+        }
+        assert.throws(add, /reject appearance/)
+        f.protocol.encode = encode
+        assert.equal(f.savedHash(), previous)
+        const retried = add()
+        assert.deepEqual(seen.slice(-2), [true, true])
+        assert.equal(restore.mock.callCount(), 0, 'failed attempts must leave the committed online view reusable')
+        assert(narrow.mock.calls.at(-1)?.result, 'the stable retry used the presence-only snapshot')
+        const issued = f.state()
+        assert(issued.worldObjectAoi.agents[id].active)
+        f.store.db.exec(
+            "CREATE TRIGGER reject_presence BEFORE UPDATE ON world_progress WHEN OLD.kind='worldObjectAoi.agents' BEGIN SELECT RAISE(ABORT,'reject lease');END",
+        )
+        assert.throws(remove, /reject lease/)
+        assert.deepEqual(f.state(), issued)
+        f.store.db.exec('DROP TRIGGER reject_presence')
+        remove()
+        assert.equal(f.state().worldObjectAoi.agents[id].active, false)
+        assert.equal(seen.at(-1), true)
+        f.edit((s) => {
+            s.extraMarker = 123
+        })
+        const restores = restore.mock.callCount()
+        const full = add()
+        assert(restore.mock.callCount() > restores, 'a different commit invalidates the old view')
+        assert.equal(seen.at(-1), false)
+        assert.deepEqual(
+            retried.map((p) => [p.id, p.payload]),
+            full.map((p) => [p.id, p.payload]),
+        )
+        assert.equal(f.state().extraMarker, 123)
+        ++now
+        remove()
+        assert.equal(seen.at(-1), true, 'a quiet second retains the committed view')
+        now += 86400
+        add()
+        assert.equal(seen.at(-1), false)
+    } finally {
+        f.store.close()
+    }
+})
+
 test('Game: current first106001 wolf checkpoint receives matching11234 records, reaches Native ready, and real damage survives AOI release/reentry', () => {
     const f = fixture('current-aoi-first-wolves', true)
     try {
@@ -458,6 +558,71 @@ test('Game: current first106001 wolf checkpoint receives matching11234 records, 
     }
 })
 
+test('Game: ordinary collection calendar leaves combat initialization independent and rolls back before an AOI reply', () => {
+    const f = fixture('calendar-with-live-enemy', false, 5),
+        id = logged[0]
+    const boundary = (Math.floor((1800000000 + 4 * 3600) / 86400) + 1) * 86400 - 4 * 3600
+    const fruit = new WorldObjectCatalog(tables).object(100, 200874)
+    const originalPacket = f.game.packet
+    try {
+        f.login()
+        f.call('TryCreateWorldObj', { objs: [id] })
+        f.hurt(id, 7)
+        f.edit((s) => {
+            s.worldObjects['100:200874'] = {
+                obj_id: 200874,
+                complete: true,
+                active: false,
+                time: boundary - 100,
+                next_time: boundary,
+                pos: fruit.pos,
+                claims: { 'step:1': true },
+            }
+            s.worldDailyCollectionClock = { version: 1, next_time: boundary }
+            s.combat.enemyAlivePending = { [id]: { generation: s.combat.enemyActivations[id].generation } }
+        })
+        f.game.clock = () => boundary
+        const before = f.state(),
+            saved = f.savedHash()
+        f.game.packet = function (name, value, ...rest) {
+            if (name === 'CSProtoWorldMapSync' && value.cmd === 38) throw Error('calendar encode rollback')
+            return originalPacket.call(this, name, value, ...rest)
+        }
+        const remove = () => f.call('TryDeleteWorldObj', { u64s: [id] })
+        assert.throws(remove, /calendar encode rollback/)
+        assert.deepEqual(f.state(), before)
+        assert.equal(f.savedHash(), saved)
+        f.game.packet = originalPacket
+        const frames = remove(),
+            after = f.state()
+        const maps = frames
+            .filter((p) => p.id === protocol.byName.get('CSProtoWorldMapSync').id)
+            .map((p) => protocol.decode(protocol.byName.get('CSProtoWorldMapSync').rsp, p.payload))
+        assert(maps.some((m) => m.cmd === 38 && m.map_info.default_objs.includes(200874)))
+        assert.equal(after.worldObjects['100:200874'].complete, false)
+        assert.deepEqual(after.combat.enemyAlivePending, before.combat.enemyAlivePending)
+        assert.equal(after.combat.runtimeEpoch, before.combat.runtimeEpoch)
+        assert.equal(after.combat.entities[id].hp, before.combat.entities[id].hp)
+        assert(!frames.some((p) => p.id === protocol.byName.get('CSProtoObjBattleInfoSync').id))
+        assert(frames.every((p) => !('worldCalendarOnly' in p)))
+        f.edit((s) => {
+            const row = s.worldObjects['100:200874']
+            row.complete = true
+            row.next_time = boundary
+            row.expand_data = { battle_group: { monsters: [] } }
+            s.worldDailyCollectionClock = { version: 1, next_time: boundary }
+        })
+        const conservative = remove()
+        assert(
+            conservative.some((p) => p.id === protocol.byName.get('CSProtoObjBattleInfoSync').id),
+            'a legacy row carrying battle data retains the complete scene publication',
+        )
+        assert.deepEqual(f.state().combat.enemyAlivePending, {})
+    } finally {
+        f.game.packet = originalPacket
+        f.store.close()
+    }
+})
 test('scope: readonly lease query admits an unhurt actor without a HP cache and rejects released/stale contexts without writes', () => {
     const c = scope(),
         id = logged[0]
@@ -631,7 +796,6 @@ test('Game: create/delete codec and SQL failures roll back leases, activation, a
         for (const mode of ['codec', 'sql']) {
             const f = fixture('current-aoi-rollback-' + operation + '-' + mode)
             const encode = f.protocol.encode,
-                save = f.store.savePlayer,
                 id = logged[0]
             try {
                 f.login()
@@ -650,11 +814,9 @@ test('Game: create/delete codec and SQL failures roll back leases, activation, a
                         return encode.call(this, name, ...args)
                     }
                 } else
-                    f.store.savePlayer = {
-                        run() {
-                            throw Error('aoi-transaction-sql')
-                        },
-                    }
+                    f.store.db.exec(
+                        "CREATE TRIGGER reject_aoi BEFORE UPDATE ON players BEGIN SELECT RAISE(ABORT,'aoi-transaction-sql'); END",
+                    )
                 const run = () =>
                     operation === 'create'
                         ? f.call('TryCreateWorldObj', { objs: [id] })
@@ -663,12 +825,11 @@ test('Game: create/delete codec and SQL failures roll back leases, activation, a
                 assert.equal(fingerprint(f.state()), before)
                 assert.equal(f.savedHash(), sql)
                 f.protocol.encode = encode
-                f.store.savePlayer = save
+                if (mode === 'sql') f.store.db.exec('DROP TRIGGER reject_aoi')
                 run()
                 assert.equal(worldObjectAoiLeaseState(f.state(), id, f.session.token).active, operation === 'create')
             } finally {
                 f.protocol.encode = encode
-                f.store.savePlayer = save
                 f.store.close()
             }
         }

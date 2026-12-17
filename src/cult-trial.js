@@ -1,7 +1,9 @@
+import { markAchievementSource } from './dirty-rows.js'
 import { pushEnemyBattleInfo } from './combat-hp-wire.js'
 import { ErrorCode } from './error-codes.js'
 import { cultPausedMillis, cultElapsedMillis, startCultClock, publishCultClock } from './cult-trial-clock.js'
 import { combatEntityStates } from './combat-enemy-lifecycle.js'
+import { worldView } from './world-object-draft.js'
 import { activateSceneCombatGroup } from './scene-combat-group-lifecycle.js'
 import { visibleEnemySlots } from './enemy-group-visibility.js'
 import fs from 'node:fs'
@@ -301,18 +303,18 @@ function cultTrialWaves(tables, run) {
 }
 
 export function isCompletedCultTrialGroup(tables, state, objectId) {
-    const run = state.cultTrial,
-        record = state.worldObjects?.[`${state.world.map_id}:${objectId}`]
-    if (!run || run.map_id !== state.world.map_id || record?.complete !== true) return false
+    const run = state.cultTrial
+    if (!run || run.map_id !== state.world.map_id) return false
+    if (worldView(state)?.[`${state.world.map_id}:${objectId}`]?.complete !== true) return false
     return cultTrialWaves(tables, run).some(
         (wave) => wave.wave_id <= (run.completed_waves ?? 0) && wave.object_ids.includes(objectId),
     )
 }
 
 export function isCultTrialPreloadGroup(tables, state, objectId) {
-    const run = state.cultTrial,
-        record = state.worldObjects?.[`${state.world.map_id}:${objectId}`]
+    const run = state.cultTrial
     if (!run) return false
+    const record = worldView(state)?.[`${state.world.map_id}:${objectId}`]
     const waves = cultTrialWaves(tables, run),
         next = run.current_wave ? waves[waves.findIndex((wave) => wave.wave_id === run.current_wave) + 1] : waves[0]
     return !!(
@@ -457,6 +459,7 @@ export function recordCultTrialResult(tables, state, now) {
 export function publishCultTrialResult(c) {
     const rankBefore = c.state.cultRankRevision ?? 0
     if (recordCultTrialResult(c.tables, c.state, c.now)) {
+        markAchievementSource(c.state, 'cultivation')
         if (c.state.cultTrial.archive_id) {
             if ((c.state.cultRankRevision ?? 0) !== rankBefore) {
                 // A fatal report forks only combat roots. ActivitySync can advance another activity's calendar.

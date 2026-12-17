@@ -11,6 +11,7 @@ import { recordNoviceNpcSpeciesWin } from './novice-duel-species.js'
 import { NoviceTasks, taskManualModel } from './novice-tasks.js'
 import { arenaScoreOutcome, arenaOutcomeTime } from './npc-kibo-outcome-time.js'
 import { recordNoviceDuelFeverOutcome } from './novice-duel-fever.js'
+import { stopArenaCasts } from './npc-kibo-interrupt.js'
 import { arenaContext, arenaSimulationMillis } from './npc-kibo-time.js'
 import { publishNpcArenaClock } from './npc-kibo-campaign-clock.js'
 import { advanceArenaScores } from './npc-kibo-clock.js'
@@ -201,6 +202,7 @@ export function settleNpcArena(c, outcome) {
     })
     // Result must arrive before FINISH/EXIT: ExitStage dereferences it.
     c.pushBefore('SCProtoKiboDuelArenaResultInfoSync', result)
+    stopArenaCasts(c, Object.keys(run.in_fight))
     c.pushBefore('SCProtoKiboDuelArenaInfoSync', {
         status: 5,
         status_endtime: settlementSeconds === 0 ? '0' : String(Math.ceil(c.now + settlementSeconds)),

@@ -4,6 +4,7 @@ import { currentEmptyVictoryTaskChain } from './task-chain-completion.js'
 import { verifiedStoryCampaignStoryClear } from './story-campaign-story-receipts.js'
 import { hasHistoricalParentDungeonClear } from './story-clear-proof-migration.js'
 import { ErrorCode } from './error-codes.js'
+import { readDraftField } from './query-draft.js'
 import { guideGroupComplete } from './guide-progress.js'
 import { cultivatedLandTaskValue, clearTaskCultivationWitnesses } from './task-cultivated-land.js'
 import { WorldObjectCatalog } from './world-objects.js'
@@ -23,24 +24,65 @@ import { taskAcceptStoryCompleted, taskAcceptOwnedPetGroup } from './task-accept
 import { taskPackageEligible, taskPackageRestoreRequired, packageIsolatedTaskIds } from './task-package-scope.js'
 export const asList = (value) => (value == null ? [] : Array.isArray(value) ? value : [value])
 const graphTables = new WeakMap()
+// Asset changes take effect with a new Tables instance. Bound shared retention
+// per table set by both entry count and the size of their source text.
+const graphCaches = new WeakMap()
+const maxTaskChars = 4 * 1024 * 1024
+
+function freezeData(value) {
+    if (value && typeof value === 'object') {
+        for (const child of Object.values(value)) freezeData(child)
+        Object.freeze(value)
+    }
+    return value
+}
+
+// Freezing a Map alone does not protect its entries. Keep the writable map
+// private, including the third argument passed to forEach callbacks.
+function readonlyNodes(nodes) {
+    const reads = Object.create(null)
+    for (const key of ['get', 'has', 'keys', 'values', 'entries', Symbol.iterator]) reads[key] = nodes[key].bind(nodes)
+    const view = new Proxy(nodes, { get: (target, key) => reads[key] ?? target[key] })
+    reads.forEach = (fn, owner) => nodes.forEach((v, k) => fn.call(owner, v, k, view))
+    return Object.freeze(view)
+}
 export class TaskGraphs {
+    #cache
+    // Keep hot references for this reader even when a long scan evicts shared entries.
+    #local = new Map()
     constructor(tables, directory = path.resolve(tables.dir, '../Config/Task')) {
         this.tables = tables
-        this.directory = directory
-        this.cache = new Map()
+        this.directory = path.resolve(directory)
+        this.#cache = graphCaches.get(tables)
+        if (!this.#cache) graphCaches.set(tables, (this.#cache = { graphs: new Map(), chars: 0 }))
     }
     get(id) {
         ensure(Number.isInteger(id) && id > 0 && id <= 0xffffffff, 'Invalid task id')
-        if (this.cache.has(id)) return this.cache.get(id)
+        const local = this.#local.get(id)
+        if (local) return local
+        const cache = this.#cache,
+            key = this.directory + '/' + id
+        const hit = cache.graphs.get(key)
+        if (hit) {
+            cache.graphs.delete(key)
+            cache.graphs.set(key, hit)
+            this.#local.set(id, hit.graph)
+            return hit.graph
+        }
         const config = this.tables.find('task', id)
         ensure(config, 'Unknown task')
-        // 1.0 exports retain the actual ast_ asset prefix. Compatibility is
-        // limited to the explicitly configured graph directory, never an old
-        // global data tree; an invalid current graph must not fall back.
-        const current = path.join(this.directory, `ast_task_client_${id}.json`)
-        const filename = fs.existsSync(current) ? current : path.join(this.directory, `task_client_${id}.json`)
-        ensure(fs.existsSync(filename), 'Task graph unavailable', ErrorCode.TaskConfFail)
-        const raw = JSON.parse(fs.readFileSync(filename, 'utf8'))
+        // Only a missing current asset permits the directory-local legacy name.
+        let text
+        for (const prefix of ['ast_task_client_', 'task_client_']) {
+            try {
+                text = fs.readFileSync(path.join(this.directory, prefix + id + '.json'), 'utf8')
+                break
+            } catch (err) {
+                if (err.code !== 'ENOENT') throw err
+            }
+        }
+        ensure(text !== undefined, 'Task graph unavailable', ErrorCode.TaskConfFail)
+        const raw = JSON.parse(text)
         ensure(raw.taskId === id, 'Mismatched task graph', ErrorCode.GameConfig)
         const nodes = new Map()
         for (const entry of asList(raw.nodes)) {
@@ -54,21 +96,31 @@ export class TaskGraphs {
         }
         const start = [...nodes.values()].filter((n) => n.nodeType === 10)
         ensure(start.length === 1 && nodes.has(raw.endNodeId), 'Task graph missing start/end', ErrorCode.GameConfig)
-        const graph = {
-            config,
+        freezeData(raw)
+        const graph = Object.freeze({
+            config: freezeData(structuredClone(config)),
             dungeonId: this.tables
                 .get('dungeon_task')
                 .find((row) => String(row.taskIds).split('|').map(Number).includes(id))?.dungeonId,
-            nodes,
+            nodes: readonlyNodes(nodes),
             start: start[0].id,
             end: raw.endNodeId,
-            requirements: asList(raw.openReqContent),
-            controllers: asList(raw.commonControllerData),
-            npcs: asList(raw.createNpcData),
-            transports: asList(raw.otherData),
-        }
+            requirements: Object.freeze(asList(raw.openReqContent)),
+            controllers: Object.freeze(asList(raw.commonControllerData)),
+            npcs: Object.freeze(asList(raw.createNpcData)),
+            transports: Object.freeze(asList(raw.otherData)),
+        })
         graphTables.set(graph, this.tables)
-        this.cache.set(id, graph)
+        this.#local.set(id, graph)
+        if (text.length <= maxTaskChars) {
+            while (cache.graphs.size >= 128 || cache.chars + text.length > maxTaskChars) {
+                const oldest = cache.graphs.keys().next().value
+                cache.chars -= cache.graphs.get(oldest).chars
+                cache.graphs.delete(oldest)
+            }
+            cache.graphs.set(key, { graph, chars: text.length })
+            cache.chars += text.length
+        }
         return graph
     }
 }
@@ -169,7 +221,10 @@ export function conditionValue(condition, state, context) {
         return Number.isInteger(group) && state.taskPetChoices?.[context.taskId] === group ? 1 : 0
     }
     if ([1100, 2508, 2526].includes(condition.conditionId) && context)
-        return state.taskEvents?.[deliveryKey(state, context.taskId, context.nodeId, context.index)] ?? 0
+        return (
+            readDraftField(state, 'taskEvents')?.[deliveryKey(state, context.taskId, context.nodeId, context.index)] ??
+            0
+        )
     if ([2501, 2513, 2514].includes(condition.conditionId)) return deliveryComplete(state, condition, context) ? 1 : 0
     if (condition.conditionId === 2519 && base.__type_TaskCondInSceneData) {
         const scene = base.__type_TaskCondInSceneData.sceneId
@@ -179,7 +234,9 @@ export function conditionValue(condition, state, context) {
         // The node's after-actions can immediately transfer out of the target
         // scene. Retain a server-validated event/CondAfter receipt, rather than
         // revoking it when TaskClientAfter arrives from the performance scene.
-        const recorded = state.taskEvents?.[deliveryKey(state, context.taskId, context.nodeId, context.index)] ?? 0
+        const recorded =
+            readDraftField(state, 'taskEvents')?.[deliveryKey(state, context.taskId, context.nodeId, context.index)] ??
+            0
         const node = state.tasks
             ?.find((task) => task.task_id === context.taskId)
             ?.nodes.find((node) => node.node_id === context.nodeId)
@@ -196,8 +253,9 @@ export function conditionValue(condition, state, context) {
             base.__type_TaskCondAreaTriggerData ??
             base.__type_TaskCondPackageDownloadCompleteData ??
             base.__type_TaskCondSignalReceiverData
-        return (state.taskEvents?.[deliveryKey(state, context.taskId, context.nodeId, context.index)] ?? 0) >=
-            Math.max(1, Number(data?.count) || 1)
+        return (readDraftField(state, 'taskEvents')?.[
+            deliveryKey(state, context.taskId, context.nodeId, context.index)
+        ] ?? 0) >= Math.max(1, Number(data?.count) || 1)
             ? 1
             : 0
     }
@@ -266,11 +324,12 @@ export function petChoiceBranchTarget(graph, config, state, taskId) {
     ensure(graph.nodes.has(chosen), 'Invalid pet-choice branch', ErrorCode.InvalidLogic)
     return chosen
 }
-export function advancePetChoiceBranch(graph, task, state) {
+export function advancePetChoiceBranch(graph, task, state, edit) {
     let changed = false
     for (const node of [...task.nodes]) {
         const chosen = petChoiceBranchTarget(graph, graph.nodes.get(node.node_id), state, task.task_id)
         if (chosen === null) continue
+        if (edit) task = edit()
         ensure(
             graph.nodes.has(chosen) && !task.finish_nodes.includes(chosen),
             'Invalid pet-choice branch',
@@ -339,6 +398,7 @@ export function acceptTask(graph, state, now, initialNodes = [graph.start]) {
         start_time: now,
     }
     advanceStartNodes(graph, task, state)
+    if (Object.isFrozen(state.tasks)) state.tasks = state.tasks.slice()
     state.tasks.push(task)
     return task
 }
@@ -392,9 +452,10 @@ export function acceptAvailableSideTasks(
 }
 // CBT3 TaskStartNode0601ff4c only sets canNextNode locally; no 9861/9862
 // request is emitted. The server must expose its executable successors.
-export function advanceStartNodes(graph, task, state) {
+export function advanceStartNodes(graph, task, state, edit) {
     const starts = task.nodes.filter((n) => graph.nodes.get(n.node_id)?.nodeType === 10)
     if (!starts.length) return false
+    if (edit) task = edit()
     for (const node of starts) {
         const next = asList(graph.nodes.get(node.node_id).nextNodeIdList)
         ensure(
@@ -423,19 +484,24 @@ export function unlockAutomaticTasks(tables, state, now) {
     }
     state.tasks ??= []
     const added = []
+    let active, completed
     for (const config of tables.get('task')) {
         if (
             config.autoAccept !== 1 ||
             config.canRepeat === 1 ||
             !taskPackageEligible(config) ||
-            taskPackageRestoreRequired(state, config.id) ||
-            state.tasks.some((t) => t.task_id === config.id) ||
-            (state.taskRecords ?? []).some((t) => t.task_id === config.id && t.count > 0)
+            taskPackageRestoreRequired(state, config.id)
         )
             continue
+        active ??= new Set(state.tasks.map((task) => task.task_id))
+        completed ??= new Set(
+            (state.taskRecords ?? []).filter((record) => record.count > 0).map((record) => record.task_id),
+        )
+        if (active.has(config.id) || completed.has(config.id)) continue
         const graph = graphs.get(config.id)
         if (!taskUnlocked(graph, state)) continue
         const task = acceptTask(graph, state, now)
+        active.add(task.task_id)
         added.push(config.id)
     }
     return [...added, ...unlockTriggeredTasks(tables, state, now, graphs)]
@@ -718,6 +784,11 @@ export function reconcileTaskBefore(tables, graph, task, node, state) {
     return true
 }
 
+function recordTaskEvent(state, key) {
+    if (readDraftField(state, 'taskEvents')?.[key] === 1) return
+    if (!state.taskEvents || Object.isFrozen(state.taskEvents)) state.taskEvents = { ...state.taskEvents }
+    state.taskEvents[key] = 1
+}
 export function refreshTaskProgress(tables, state) {
     let graphs = automaticGraphs.get(tables)
     if (!graphs) {
@@ -725,10 +796,20 @@ export function refreshTaskProgress(tables, state) {
         automaticGraphs.set(tables, graphs)
     }
     const changed = []
-    for (const task of state.tasks) {
+    for (let i = 0; i < state.tasks.length; i++) {
+        let task = state.tasks[i]
         const graph = graphs.get(task.task_id)
-        let dirty = advanceStartNodes(graph, task, state)
-        if (advancePetChoiceBranch(graph, task, state)) dirty = true
+        // v5 combat drafts can borrow completed snapshot rows. Detach the
+        // specific task before a graph transition or a verified node edit.
+        function edit() {
+            if (Object.isFrozen(task)) {
+                if (Object.isFrozen(state.tasks)) state.tasks = state.tasks.slice()
+                task = state.tasks[i] = structuredClone(task)
+            }
+            return task
+        }
+        let dirty = advanceStartNodes(graph, task, state, edit)
+        if (advancePetChoiceBranch(graph, task, state, edit)) dirty = true
         for (const node of task.nodes)
             nodeConditions(graph.nodes.get(node.node_id)).forEach((q, index) => {
                 if (q.conditionId === 2500 && node.client_before) {
@@ -778,8 +859,7 @@ export function refreshTaskProgress(tables, state) {
                             return e?.object_id === d.npcId && e.slot === slot && e.hp === 0
                         })
                     ) {
-                        state.taskEvents ??= {}
-                        state.taskEvents[deliveryKey(state, task.task_id, node.node_id, index)] = 1
+                        recordTaskEvent(state, deliveryKey(state, task.task_id, node.node_id, index))
                     }
                     return
                 }
@@ -790,7 +870,7 @@ export function refreshTaskProgress(tables, state) {
                         data?.useExistEnemy &&
                         data.createNpcId > 0 &&
                         state.combat?.map_id === state.world.map_id &&
-                        !state.taskEvents?.[deliveryKey(state, task.task_id, node.node_id, index)]
+                        !readDraftField(state, 'taskEvents')?.[deliveryKey(state, task.task_id, node.node_id, index)]
                     ) {
                         // Existing task units live in a CreateBattleUnit controller,
                         // not this condition's enemiesDatas. Client group-removal
@@ -827,8 +907,7 @@ export function refreshTaskProgress(tables, state) {
                                 )
                             })
                         if (complete) {
-                            state.taskEvents ??= {}
-                            state.taskEvents[deliveryKey(state, task.task_id, node.node_id, index)] = 1
+                            recordTaskEvent(state, deliveryKey(state, task.task_id, node.node_id, index))
                         }
                     }
                 }
@@ -850,11 +929,11 @@ export function refreshTaskProgress(tables, state) {
                     )
                 })
                 if (complete) {
-                    state.taskEvents ??= {}
-                    state.taskEvents[deliveryKey(state, task.task_id, node.node_id, index)] = 1
+                    recordTaskEvent(state, deliveryKey(state, task.task_id, node.node_id, index))
                 }
             })
-        for (const node of task.nodes) {
+        for (let n = 0; n < task.nodes.length; n++) {
+            const node = task.nodes[n]
             const values = nodeConditions(graph.nodes.get(node.node_id)).map((q, index) =>
                 conditionValue(q, state, {
                     taskId: task.task_id,
@@ -864,11 +943,18 @@ export function refreshTaskProgress(tables, state) {
                 }),
             )
             if (JSON.stringify(values) !== JSON.stringify(node.node_values)) {
-                node.node_values = values
+                edit().nodes[n].node_values = values
                 dirty = true
             }
         }
-        for (const node of task.nodes) if (reconcileTaskBefore(tables, graph, task, node, state)) dirty = true
+        for (let n = 0; n < task.nodes.length; n++) {
+            const node = task.nodes[n]
+            if (node.client_before) continue
+            if (reconcileTaskBefore(tables, graph, task, Object.isFrozen(task) ? { ...node } : node, state)) {
+                edit().nodes[n].client_before = true
+                dirty = true
+            }
+        }
         if (dirty) changed.push(task)
     }
     return changed

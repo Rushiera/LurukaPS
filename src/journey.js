@@ -1,4 +1,7 @@
+import { petView } from './roster-draft.js'
+import { readDraftField } from './query-draft.js'
 import { petFruitUseFacts, petFruitUseRule, petFruitUseValue } from './pet-fruit-use-progress.js'
+import { observeRows, writableRows, sealProgressRows } from './dirty-rows.js'
 import { mutationChoiceRule, mutationChoiceValue, mutationChoiceRevision } from './mutation-choice-progress.js'
 import { heroPhotoRule, heroPhotoValue, heroPhotoRevision } from './hero-photo-progress.js'
 import { crisisClearRule, crisisClearValue } from './crisis-clear-progress.js'
@@ -297,10 +300,13 @@ export function journeyLedger(state) {
     const ledger = (state.journey ??= { version: 1, targets: {}, tasks: {}, traceId: 0, pointMask: 0, windowShow: 0 })
     ledger.targetRevision ??= 0
     ledger.claimRevision ??= 0
+    return checkedJourneyLedger(ledger)
+}
+function checkedJourneyLedger(ledger) {
     ensure(
         ledger?.version === 1 &&
-            ledger.targets &&
-            !Array.isArray(ledger.targets) &&
+            readDraftField(ledger, 'targets') &&
+            !Array.isArray(readDraftField(ledger, 'targets')) &&
             ledger.tasks &&
             !Array.isArray(ledger.tasks) &&
             [ledger.traceId, ledger.pointMask, ledger.windowShow, ledger.targetRevision, ledger.claimRevision].every(
@@ -313,7 +319,7 @@ export function journeyLedger(state) {
 }
 function permanentPets(state) {
     const trial = new Set((state.trialGroup?.pets ?? []).map((p) => String(p.guid)))
-    return (state.pets ?? []).filter((p) => !p.trail && !trial.has(String(p.guid)))
+    return (petView(state) ?? []).filter((p) => !p.trail && !trial.has(String(p.guid)))
 }
 function petTeamSelection(state) {
     const manager = effectiveFormationManager(state),
@@ -511,7 +517,7 @@ function evaluation(model, state, facts = sourceFacts(model, state)) {
         pendingComplete.add(id)
         const value =
             isUnlocked(id) &&
-            row.ids.reduce((n, target) => n + (ledger.targets[target]?.complete ? 1 : 0), 0) >=
+            row.ids.reduce((n, target) => n + (readDraftField(ledger, 'targets')[target]?.complete ? 1 : 0), 0) >=
                 (row.needCompleteNum || row.ids.length)
         pendingComplete.delete(id)
         completed.set(id, value)
@@ -528,11 +534,12 @@ export function taskComplete(model, state, id) {
 export function observeJourney(tables, state, kinds, now) {
     const model = journeyModel(tables),
         ledger = journeyLedger(state),
+        previous = readDraftField(ledger, 'targets'),
         changed = [],
         facts = new Map()
     const rows = kinds ? [...new Set(kinds)].flatMap((kind) => model.byKind.get(kind) ?? []) : model.targets
     for (const row of rows) {
-        const saved = ledger.targets[row.id]
+        const saved = readDraftField(ledger, 'targets')[row.id]
         if (saved)
             ensure(
                 uint(saved.value) &&
@@ -561,17 +568,21 @@ export function observeJourney(tables, state, kinds, now) {
                 ? Math.min(row.targetParam, raw)
                 : Math.max(saved?.value ?? 0, Math.min(row.targetParam, raw))
         if (!saved || value !== saved.value || (authoritativeResource && value >= row.targetParam && !saved.complete)) {
-            ledger.targets[row.id] = { value, complete: value >= row.targetParam, claimed: false }
+            writableRows(ledger, 'targets')[row.id] = { value, complete: value >= row.targetParam, claimed: false }
             changed.push(row.id)
         }
     }
     if (changed.length) bump(ledger, 'targetRevision')
     if (kinds === undefined) ledger.observedSources = sourceRevisions(state, model, now)
+    sealProgressRows(previous, readDraftField(ledger, 'targets'), changed)
     return changed
 }
 export function journeyPoints(model, state) {
     const ledger = journeyLedger(state)
-    return model.targets.reduce((n, r) => n + (ledger.targets[r.id]?.claimed ? r.completePoint : 0), 0)
+    return model.targets.reduce(
+        (n, r) => n + (readDraftField(ledger, 'targets')[r.id]?.claimed ? r.completePoint : 0),
+        0,
+    )
 }
 export function journeySnapshot(tables, state) {
     const model = journeyModel(tables),
@@ -589,8 +600,14 @@ export function journeySnapshot(tables, state) {
         })),
         journey_target: model.referencedTargets.map((row) => ({
             target_id: row.id,
-            target_progress: [{ condition_id: row.tokens[0], condition_val: ledger.targets[row.id]?.value ?? 0 }],
-            target_reward_status: ledger.targets[row.id]?.claimed ? 2 : ledger.targets[row.id]?.complete ? 1 : 0,
+            target_progress: [
+                { condition_id: row.tokens[0], condition_val: readDraftField(ledger, 'targets')[row.id]?.value ?? 0 },
+            ],
+            target_reward_status: readDraftField(ledger, 'targets')[row.id]?.claimed
+                ? 2
+                : readDraftField(ledger, 'targets')[row.id]?.complete
+                  ? 1
+                  : 0,
         })),
         trace_id: ledger.traceId,
         point_val: journeyPoints(model, state),
@@ -618,7 +635,7 @@ export function claimJourney(c, request) {
     const claims = [],
         selectedTargets = new Set()
     const addTarget = (target, explicit) => {
-        const saved = ledger.targets[target.id]
+        const saved = readDraftField(ledger, 'targets')[target.id]
         if (saved?.claimed || selectedTargets.has(target.id)) return
         if (!explicit && (!target.supported || !saved?.complete)) return
         ensure(target.supported, 'Journey condition event source not implemented', ErrorCode.FunctionClosed)
@@ -649,10 +666,14 @@ export function claimJourney(c, request) {
         c.state,
         claims.flatMap(({ row, target }) => parseRewards(target ? row.reward : row.taskReward)),
     )
+    const previousTargets = readDraftField(ledger, 'targets'),
+        targetIds = claims.filter(({ target }) => target).map(({ id }) => id),
+        targets = targetIds.length ? writableRows(ledger, 'targets') : previousTargets
     for (const { id, target } of claims) {
-        const map = target ? ledger.targets : ledger.tasks
-        map[id] = { ...map[id], ...(target ? {} : { complete: true }), claimed: true }
+        if (target) targets[id] = { ...targets[id], claimed: true }
+        else ledger.tasks[id] = { ...ledger.tasks[id], complete: true, claimed: true }
     }
+    sealProgressRows(previousTargets, targets, targetIds)
     if (claims.length) bump(ledger, 'claimRevision')
     publishJourney(c)
     return { rewards, ...(rewards.length ? { src: rewardSource(c.tables, 'journeyTaskReward') } : {}) }
@@ -685,7 +706,7 @@ function sourceRevisions(state, model, now) {
         // Full typed root validation belongs to evaluation after a real revision
         // change, not a scan of every historical puzzle on stable requests.
         petPuzzle: state.petPuzzleProgress?.revision ?? 0,
-        captureTalent: state.captureTalentProgress?.revision ?? 0,
+        captureTalent: readDraftField(state, 'captureTalentProgress')?.revision ?? 0,
         pet: state.petRevision ?? 0,
         home: state.homeRevision ?? 0,
         chest: state.worldChestHistory?.total ?? 0,
@@ -730,8 +751,12 @@ function sourceRevisions(state, model, now) {
 }
 export function notifyJourney(c, protocolName) {
     const model = journeyModel(c.tables)
-    const fresh = !c.state.journey
-    const ledger = journeyLedger(c.state),
+    const saved = readDraftField(c.state, 'journey'),
+        fresh = !saved
+    const ledger =
+            saved?.targetRevision !== undefined && saved?.claimRevision !== undefined
+                ? checkedJourneyLedger(saved)
+                : journeyLedger(c.state),
         revisions = sourceRevisions(c.state, model, c.now)
     if (fresh) observeJourney(c.tables, c.state, undefined, c.now)
     else {
@@ -785,23 +810,24 @@ export function notifyJourney(c, protocolName) {
         observeJourney(c.tables, c.state, /Journey|GM/.test(protocolName) ? model.supportedKinds : kinds, c.now)
     }
     // Lifetime migration may initialize the chest aggregate during evaluation.
-    ledger.observedSources = sourceRevisions(c.state, model, c.now)
+    const current = journeyLedger(c.state)
+    current.observedSources = sourceRevisions(c.state, model, c.now)
     const facts = sourceFacts(model, c.state)
-    if (ledger.sourceSignature === syncKey(ledger, facts)) return
+    if (current.sourceSignature === syncKey(current, facts)) return
     publishJourney(c)
 }
 
 export function notifyWorldBossJourney(c) {
     // Combat drafts borrow unrelated state. Clone only for a real boss death,
     // rather than cloning all journey data for every ordinary damage report.
-    c.state.journey = structuredClone(c.state.journey)
-    if (observeJourney(c.tables, c.state, [15049], c.now).length) publishJourney(c)
+    if (observeRows(c.state, 'journey', 'targets', () => observeJourney(c.tables, c.state, [15049], c.now)).length)
+        publishJourney(c)
 }
 export function notifyCrisisJourney(c) {
     // Only a new committed victory reaches this branch. Combat drafts borrow
     // the old journey tree; copy it before changing target/reward receipts.
-    c.state.journey = structuredClone(c.state.journey)
-    if (observeJourney(c.tables, c.state, [12253], c.now).length) publishJourney(c)
+    if (observeRows(c.state, 'journey', 'targets', () => observeJourney(c.tables, c.state, [12253], c.now)).length)
+        publishJourney(c)
     const ledger = journeyLedger(c.state)
     ledger.observedSources = { ...ledger.observedSources, crisisClears: crisisRevision(c.state) }
 }
@@ -816,5 +842,9 @@ export function publishJourney(c) {
 export function notifyJourneySystemUnlock(c, ids) {
     if (!ids.length) return
     const model = journeyModel(c.tables)
-    if (ids.some((id) => model.sourceSystemIds.includes(id))) notifyJourney(c, 'SystemUnlock')
+    if (!ids.some((id) => model.sourceSystemIds.includes(id))) return
+    // Combat and tick drafts may still borrow the published journey. Both
+    // observation and packet construction update its ledger before SQL commits.
+    if (c.state.journey) c.state.journey = structuredClone(c.state.journey)
+    notifyJourney(c, 'SystemUnlock')
 }

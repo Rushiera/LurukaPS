@@ -5,8 +5,35 @@ import protobuf from 'protobufjs'
 import { protocolSchemaShape, protocolSchemaOptions } from './protocol-schema.js'
 const sourceTextBytes = (bytes, source) =>
     source?.textFingerprint === 'utf8-lf' ? Buffer.from(bytes.toString('utf8').replaceAll('\r\n', '\n')) : bytes
+// Keep protobufjs responsible for wire parsing. Convert decoded Long values
+// without its repeated radix division or modifying the shared Long prototype.
+const decimal = (n) => (n.high === 0 ? String(n.low >>> 0) : n.toBigInt().toString())
+class ReportReader extends protobuf.BufferReader {
+    uint64() {
+        return decimal(super.uint64())
+    }
+    int64() {
+        return decimal(super.int64())
+    }
+    sint64() {
+        return decimal(super.sint64())
+    }
+}
+function supportsReportReader(type, seen = new Set()) {
+    if (seen.has(type)) return true
+    seen.add(type)
+    // Long map keys use protobufjs's binary key representation.
+    return type.fieldsArray.every(
+        (f) =>
+            !f.map &&
+            !['fixed64', 'sfixed64'].includes(f.type) &&
+            (!(f.resolvedType instanceof protobuf.Type) || supportsReportReader(f.resolvedType, seen)),
+    )
+}
 export class Protocol {
     #types = new Map()
+    #prepared = new Set()
+    #report
     constructor(base) {
         const protocolBytes = fs.readFileSync(path.join(base, 'configs/protocol.json'))
         this.entries = JSON.parse(protocolBytes)
@@ -124,11 +151,33 @@ export class Protocol {
                 }
             }
         if (this.source && this.missing.length) throw Error('Active protocol has missing message definitions')
+        const report = this.root.lookup('cs.BattleInfoReduce')
+        if (report instanceof protobuf.Type && protobuf.util.Long?.prototype.toBigInt && supportsReportReader(report))
+            this.#report = report
     }
     type(name) {
         const key = name.includes('.') ? name : `cs.${name}`
         if (!this.#types.has(key)) this.#types.set(key, this.root.lookupType(key))
         return this.#types.get(key)
+    }
+    prepare(names = this.entries.flatMap((entry) => [entry.req, entry.rsp]).filter(Boolean)) {
+        const missing = new Set(this.missing.map((entry) => entry.type)),
+            pending = new Set()
+        const visit = (type) => {
+            if (this.#prepared.has(type) || pending.has(type)) return
+            pending.add(type)
+            for (const field of type.fieldsArray)
+                if (field.resolvedType instanceof protobuf.Type) visit(field.resolvedType)
+        }
+        for (const name of names) if (!missing.has(name)) visit(this.type(name))
+        // protobufjs normally generates these functions on first use.
+        // Prepare referenced message types before accepting connections,
+        // without issuing game requests or relaxing any field checks.
+        for (const type of pending) {
+            type.setup()
+            this.#prepared.add(type)
+        }
+        return this.#prepared.size
     }
     encode(name, value) {
         if (!name) return Buffer.alloc(0)
@@ -156,8 +205,9 @@ export class Protocol {
             return {}
         }
         const type = this.type(name)
-        return type.toObject(type.decode(bytes), {
-            longs: String,
+        const fast = type === this.#report && Buffer.isBuffer(bytes)
+        return type.toObject(type.decode(fast ? new ReportReader(bytes) : bytes), {
+            longs: fast ? undefined : String,
             bytes: String,
             defaults: false,
             arrays: true,

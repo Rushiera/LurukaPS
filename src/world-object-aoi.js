@@ -1,6 +1,8 @@
 import { randomHabitatActorScope, inactiveRandomHabitatGroup } from './world-random-habitats.js'
+import { worldView } from './world-object-draft.js'
+import { readDraftField, sealSceneRows, trackedRows } from './dirty-rows.js'
 import { inactiveWorldEnemyRespawnGroup } from './world-enemy-respawn-state.js'
-import { enemyWireHp, enemyPhaseInfo, pushEnemyBattleInfo } from './combat-hp-wire.js'
+import { pushEnemyBattleInfo } from './combat-hp-wire.js'
 import { currentCaptureResult, clearSupersededCaptureTombstone } from './pet-capture-scope.js'
 import { createHash } from 'node:crypto'
 import { ErrorCode } from './error-codes.js'
@@ -13,8 +15,9 @@ import { breakCombineSnapshot } from './combat-break-combine.js'
 import { combatState } from './combat-state.js'
 import {
     activateCombatGroup,
+    applyEnemyPresentations,
     combatEnemyRoot,
-    combatEntityStates,
+    combatEntityView,
     rememberCombatEnemyPresentation,
 } from './combat-enemy-lifecycle.js'
 import { inactiveCampaignEnemyGroup } from './inactive-campaign-enemies.js'
@@ -148,9 +151,13 @@ export function resetWorldObjectAoiSession(state, token) {
         ),
     }
 }
+function leaseView(state) {
+    const view = readDraftField(state, 'worldObjectAoi')
+    return trackedRows(view?.agents) ? view : state.worldObjectAoi
+}
 function ledger(c, battle) {
-    if (c.state.worldObjectAoi === undefined) resetWorldObjectAoiSession(c.state, c.combatSessionId)
-    const previous = c.state.worldObjectAoi
+    if (readDraftField(c.state, 'worldObjectAoi') === undefined) resetWorldObjectAoiSession(c.state, c.combatSessionId)
+    const previous = leaseView(c.state)
     inspectLedger(previous)
     ensure(
         previous.connection_hash === connectionHash(c.combatSessionId),
@@ -164,12 +171,12 @@ function ledger(c, battle) {
     const same = previous.scene?.map_id === scene?.map_id && previous.scene?.runtime_epoch === scene?.runtime_epoch
     const next = { ...previous, scene, agents: same ? { ...previous.agents } : {} }
     c.state.worldObjectAoi = next
-    return next
+    return { next, base: same ? previous.agents : undefined }
 }
 // Read-only admission query for visual relays; never initialize actor state.
 export function worldObjectAoiLeaseState(state, value, token) {
     const id = identity(value),
-        leases = state.worldObjectAoi
+        leases = leaseView(state)
     if (leases === undefined) return { known: false, active: false }
     inspectLedger(leases)
     const receipt = leases.agents[id.guid],
@@ -244,7 +251,7 @@ export const isCurrentDynamicWorldObjectId = (objectId) =>
 function worldSource(tables, state, objectId, deleting) {
     const map = state.world.map_id,
         world = catalog(tables),
-        record = state.worldObjects?.[map + ':' + objectId]
+        record = worldView(state)?.[map + ':' + objectId]
     const dynamic = record?.expand_data?.dynamic_obj
     if (dynamic) {
         // Current TDWorldmapTable.IsDynamicObject06024b4b and
@@ -314,7 +321,7 @@ export function worldItemInteractionSource(tables, state, objectId) {
 function requireEnemySource(c, id, deleting = false, definition = undefined) {
     const tables = scopedTables(c.tables, c.state)
     if (id.kind === 3) worldSource(tables, c.state, id.objectId, deleting)
-    definition ??= enemyDefinition(c.tables, c.state, id.guid)
+    definition ??= enemyDefinition(c.tables, c.state, id.guid, c.fixedSpawns)
     ensure(
         definition && !definition.npc_duel,
         'World enemy is not in the current declared roster',
@@ -336,11 +343,10 @@ export function worldEnemySourceAvailable(c, value, definition, { allowReleased 
     if (![3, 4, 7].includes(id.kind)) return false
     try {
         definition = requireEnemySource(c, id, false, definition)
-        const life =
-            c.state.combat?.map_id === c.state.world.map_id ? combatEntityStates(c.state.combat)[id.guid] : null
+        const life = c.state.combat?.map_id === c.state.world.map_id ? combatEntityView(c.state.combat, id.guid) : null
         if (life?.hp === 0 && life.alive_state === 1 && !life.captured && life.pack_id === definition.pack_id)
             return false
-        const record = c.state.worldObjects?.[`${c.state.world.map_id}:${id.objectId}`]
+        const record = worldView(c.state)?.[`${c.state.world.map_id}:${id.objectId}`]
         if (
             id.kind === 3 &&
             record?.claims?.random_habitat &&
@@ -439,7 +445,9 @@ function enemyAdmission(c, descriptor, battle) {
     valid(positive(count) && count <= 256, 'World enemy roster size is malformed')
     const packIds = Array.from(
         { length: count },
-        (_, slot) => enemyDefinition(c.tables, c.state, (BigInt(root) | (BigInt(slot) << 32n)).toString())?.pack_id,
+        (_, slot) =>
+            enemyDefinition(c.tables, c.state, (BigInt(root) | (BigInt(slot) << 32n)).toString(), c.fixedSpawns)
+                ?.pack_id,
     )
     valid(packIds.every(positive), 'World enemy roster is incomplete')
     let scopeKey = current?.scopeKey,
@@ -492,13 +500,12 @@ function enemyAdmission(c, descriptor, battle) {
 }
 function prepareEnemy(c, descriptor, battle) {
     if (descriptor.cultPreload) {
-        const entity = combatEntityStates(battle)[descriptor.guid],
+        const entity = combatEntityView(battle, descriptor.guid),
             activation = battle.enemyActivations?.[combatEnemyRoot(descriptor.guid)]
         valid(
             activation?.active === false && entity?.pack_id === descriptor.definition.pack_id && positive(entity.hp),
             'Cultivation preload source is not an initialized dormant enemy',
         )
-        rememberCombatEnemyPresentation(c.state, descriptor.guid, descriptor.definition.pack_id)
         return entity
     }
     const id = descriptor.guid,
@@ -520,7 +527,7 @@ function prepareEnemy(c, descriptor, battle) {
             adoptExisting: !current,
             sourceKind,
         })
-    const cached = combatEntityStates(battle)[id]
+    const cached = combatEntityView(battle, id)
     valid(!cached || cached.pack_id === definition.pack_id, 'World enemy cached source identity is unavailable')
     const entity = cached ?? {
         uuid: id,
@@ -536,7 +543,6 @@ function prepareEnemy(c, descriptor, battle) {
     )
     // Pure appearances must not fill the bounded mutation cache and evict
     // accepted partial HP. Actual combat owns all HP/death cache writes.
-    rememberCombatEnemyPresentation(c.state, id, definition.pack_id)
     return entity
 }
 
@@ -584,7 +590,7 @@ function describeCreation(c, id) {
         const tables = scopedTables(c.tables, c.state),
             row = catalog(tables).find('worldmap_' + c.state.world.map_id, id.objectId)
         const campaign = c.state.storyCampaign,
-            record = c.state.worldObjects?.[c.state.world.map_id + ':' + id.objectId]
+            record = worldView(c.state)?.[c.state.world.map_id + ':' + id.objectId]
         if (
             campaign?.status === 2 &&
             campaign.map_id === c.state.world.map_id &&
@@ -630,6 +636,8 @@ export function createWorldObjectAoi(c, request) {
     const battle = combatState(c.state, c.now)
     const ids = requestIds(request.objs)
     for (const id of ids) clearSupersededCaptureTombstone(c.state, id.guid)
+    // Fixed spawns only. Keep the cache local to this creation batch.
+    if (ids.some((row) => row.kind === 3)) c = { ...c, fixedSpawns: new Map() }
     const heldBosses = new Map()
     const descriptors = ids
         .map((id) => describeCreation(c, id))
@@ -659,7 +667,7 @@ export function createWorldObjectAoi(c, request) {
                     ))
             )
                 return true
-            const old = combatEntityStates(battle)[descriptor.guid],
+            const old = combatEntityView(battle, descriptor.guid),
                 admission = enemyAdmission(c, descriptor, battle),
                 lease = worldObjectAoiLeaseState(c.state, descriptor.guid, c.combatSessionId)
             valid(
@@ -687,7 +695,7 @@ export function createWorldObjectAoi(c, request) {
                 'Multi-slot limited boss quota hold is not implemented',
                 ErrorCode.FunctionClosed,
             )
-            const record = c.state.worldObjects?.[`${c.state.world.map_id}:${descriptor.objId}`]
+            const record = worldView(c.state)?.[`${c.state.world.map_id}:${descriptor.objId}`]
             // Native queues inactive data only when next_time+10 > time. This is
             // a quota hold, not a new-life timer: primary records remain untouched.
             heldBosses.set(descriptor.objId, {
@@ -709,33 +717,32 @@ export function createWorldObjectAoi(c, request) {
         })
     if (heldBosses.size) publishWorldBossDaily(c, true, [...heldBosses.values()])
     if (!descriptors.length) return { objs: [] }
-    const leases = ledger(c, battle),
+    const { next: leases, base } = ledger(c, battle),
+        presentations = {},
         objs = []
     for (const descriptor of descriptors) {
         const id = descriptor.guid,
             previous = leases.agents[id],
-            priorEnemy = descriptor.definition ? combatEntityStates(battle)[id] : null
+            priorEnemy = descriptor.definition ? combatEntityView(battle, id) : null
         // LOCAL deterministic agent identity: opaque on the wire, admitted
         // from the current source GUID. No official allocation counter claim.
         const data = { unit_id: id }
         let entity
         if (descriptor.definition) {
             entity = prepareEnemy(c, descriptor, battle)
+            rememberCombatEnemyPresentation(c.state, id, descriptor.definition.pack_id, presentations)
             // The pending ACK is returned by the handler before these pushes.
             // HP/alive cache must precede Appear releasing the native waiter.
-            pushEnemyBattleInfo(c, {
-                infos: [
-                    {
-                        uuid: id,
-                        hp: entity.hp,
-                        sp: entity.sp ?? 0,
-                        alive_state: entity.alive_state ?? (entity.hp ? 0 : 1),
-                        final_blow_guid: entity.final_blow_guid ?? '0',
-                        reason: 0,
-                    },
-                ],
-            })
-            data.fobj_base_data = { hp: enemyWireHp(c, id, entity.hp).hp, sp: entity.sp ?? 0 }
+            const vital = {
+                uuid: id,
+                hp: entity.hp,
+                sp: entity.sp ?? 0,
+                alive_state: entity.alive_state ?? (entity.hp ? 0 : 1),
+                final_blow_guid: entity.final_blow_guid ?? '0',
+                reason: 0,
+            }
+            const projection = pushEnemyBattleInfo(c, { infos: [vital] })
+            data.fobj_base_data = { hp: projection?.hp ?? entity.hp, sp: vital.sp }
             data.mon_base_data = {
                 enemy_pack: descriptor.definition.pack_id,
                 mob_cfg_id: descriptor.definition.config_id,
@@ -753,7 +760,7 @@ export function createWorldObjectAoi(c, request) {
             // bar. SetMonsterBaseData stores it in the cold entity cache.
             // Keep10010 reserved for real phase initialization/transitions;
             // publishing this snapshot never replaces accepted current HP.
-            data.mon_base_data.info = enemyPhaseInfo(c, id, entity.hp) ?? {
+            data.mon_base_data.info = projection?.phase ?? {
                 uuid: id,
                 phase: 0,
                 base_hp: descriptor.definition.max_hp,
@@ -799,6 +806,12 @@ export function createWorldObjectAoi(c, request) {
         Object.values(leases.agents).filter((receipt) => receipt.active).length <= 8192,
         'World-object presence capacity is exhausted',
     )
+    applyEnemyPresentations(c.state, presentations)
+    sealSceneRows(
+        base,
+        leases.agents,
+        objs.map((row) => row.guid),
+    )
     return { objs }
 }
 export function deleteWorldObjectAoi(c, request) {
@@ -814,7 +827,7 @@ export function deleteWorldObjectAoi(c, request) {
         'GUID is not a current world-object presence source',
         ErrorCode.InvalidTarget,
     )
-    const previous = c.state.worldObjectAoi
+    const previous = leaseView(c.state)
     if (previous === undefined) return {}
     inspectLedger(previous)
     ensure(
@@ -824,22 +837,24 @@ export function deleteWorldObjectAoi(c, request) {
     )
     const sameScene =
         previous.scene?.map_id === c.state.world.map_id && previous.scene?.runtime_epoch === battle?.runtimeEpoch
-    const leases = { ...previous, agents: { ...previous.agents } }
-    let changed = false
+    let agents = previous.agents
     for (const id of ids) {
-        const previous = leases.agents[id.guid]
+        const lease = agents[id.guid]
         // Current Native keeps its0.3s delete queue across scene leave. There
         // is no map/epoch in11237: release issued receipts, never look up old
         // cleanup GUIDs in the destination map or invent an unissued lease.
-        if (!previous?.active) continue
-        leases.agents[id.guid] = { ...previous, active: false }
-        changed = true
+        if (!lease?.active) continue
+        if (agents === previous.agents) agents = { ...agents }
+        agents[id.guid] = { ...lease, active: false }
         if (sameScene) {
             c.push('SCProtoControlChangeByDelNtf', { agent_uid: id.guid })
             c.push('SCProtoObjDisappearNtf', { agent_uid: id.guid })
         }
     }
-    if (changed) c.state.worldObjectAoi = leases
+    if (agents !== previous.agents) {
+        const changed = ids.filter(({ guid }) => agents[guid] !== previous.agents[guid]).map((row) => row.guid)
+        c.state.worldObjectAoi = { ...previous, agents: sealSceneRows(previous.agents, agents, changed) }
+    }
     return {}
 }
 
@@ -860,9 +875,10 @@ const worldFields = [
 ]
 export function dynamicWorldObjectSnapshot(tables, state, mapId) {
     ensure(positive(mapId) && tables.find('world_city', mapId), 'Unknown dynamic-object map', ErrorCode.InvalidTarget)
-    valid(state.worldObjects === undefined || object(state.worldObjects), 'Dynamic world-object storage is malformed')
+    const records = worldView(state)
+    valid(records === undefined || object(records), 'Dynamic world-object storage is malformed')
     const objs = []
-    for (const [key, record] of Object.entries(state.worldObjects ?? {})) {
+    for (const [key, record] of Object.entries(records ?? {})) {
         if (!key.startsWith(mapId + ':') || !record?.expand_data?.dynamic_obj) continue
         const id = Number(key.slice(String(mapId).length + 1)),
             dynamic = record.expand_data.dynamic_obj

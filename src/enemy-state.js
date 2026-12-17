@@ -1,4 +1,6 @@
 import { managedRandomHabitat } from './world-random-habitats.js'
+import { worldView } from './world-object-draft.js'
+import { readDraftField } from './query-draft.js'
 import { WorldObjectCatalog } from './world-objects.js'
 import { selectedWorldDifficulty } from './world-difficulty-catalogue.js'
 import { TaskGraphs, asList, nodeConditions } from './tasks.js'
@@ -36,7 +38,35 @@ export function enemyBaseHpValue(tables, definition) {
     if (!base || !growth) return null
     return Math.fround(Math.fround(pairValue(base.baseAttribute, 5) * pairValue(growth.baseAttribute, 5)) / 10000)
 }
-export function enemyDefinition(tables, state, uuid, report = null) {
+// One synchronous publication can revisit hundreds of old scene actors.
+// Index only the active task bindings. HP, epoch and actor state stay live.
+function taskBindings(tables, state, graphs) {
+    const direct = new Map()
+    for (const task of state.tasks ?? []) {
+        for (const node of task.nodes) {
+            const graph = graphs.get(task.task_id)
+            for (const q of nodeConditions(graph.nodes.get(node.node_id))) {
+                const base = q.__type_TaskConditionBaseData ?? {}
+                for (const data of asList(
+                    base.__type_TaskCondEnemiesGroupData?.enemiesDatas ??
+                        base.__type_TaskCondFractalPetCatchData?.enemyData,
+                )) {
+                    if (data?.sceneId !== state.world.map_id) continue
+                    // Preserve the last matching node and first controller precedence.
+                    direct.set(data.createNpcId, {
+                        data,
+                        taskConfig: graph.config,
+                        taskId: task.task_id,
+                        node: node.node_id,
+                        groupId: data.__type_TaskEnemiesOverrideData?.enemiesGroupId,
+                    })
+                }
+            }
+        }
+    }
+    return { direct, controllers: taskEnemyGroups(tables, state) }
+}
+export function enemyDefinition(tables, state, uuid, report = null, publication) {
     if (state.abyssRun?.map_id === state.world.map_id) tables = abyssTables(tables)
     const arena = state.combat?.npcDuel
     const actor = arena?.map_id === state.world.map_id ? arena.actors[String(uuid)] : null
@@ -49,33 +79,37 @@ export function enemyDefinition(tables, state, uuid, report = null) {
                 : actor.max_hp,
             npc_duel: true,
         }
-    const id = BigInt(uuid),
-        kind = Number(id >> 56n),
-        slot = Number((id >> 32n) & 0xffffffn),
-        object = Number(id & 0xffffffffn)
-    if (![3, 4, 7].includes(kind)) return null
     // A single report can revisit the same fixed spawn for every Add, Free and Hurt.
     // Dynamic rosters and dungeon/task overrides must be resolved at the point of use.
     const map = state.world.map_id
-    const reusable =
+    const eligible =
         report &&
-        kind === 3 &&
         !arena &&
         !state.rebornDoors?.active &&
         !state.entrust?.run &&
         !state.storyCampaign &&
         !state.cultTrial &&
-        !state.abyssRun &&
-        !state.worldObjects?.[map + ':' + object]?.expand_data
-    const previous = reusable && report.get(uuid)
+        !state.abyssRun
+    const previous = eligible && report.get(uuid)
     if (
         previous &&
+        previous.tables === tables &&
+        previous.battle === state.combat &&
+        previous.epoch === state.combat?.runtimeEpoch &&
         previous.map === map &&
+        !worldView(state)?.[previous.objectKey]?.expand_data &&
         previous.activations === state.combat?.enemyActivations &&
         previous.level === state.combat?.entities?.[uuid]?.level &&
         (previous.difficulty === undefined || previous.difficulty === selectedWorldDifficulty(tables, state))
     )
         return previous.definition
+    const id = BigInt(uuid),
+        kind = Number(id >> 56n)
+    if (kind !== 3 && kind !== 4 && kind !== 7) return null
+    const slot = Number((id >> 32n) & 0xffffffn),
+        object = Number(id & 0xffffffffn)
+    const objectKey = eligible && kind === 3 ? map + ':' + object : null
+    const reusable = objectKey !== null && !worldView(state)?.[objectKey]?.expand_data
     let cached = catalogs.get(tables)
     if (!cached) {
         cached = { world: new WorldObjectCatalog(tables, tables.abyss_directory), graphs: new TaskGraphs(tables) }
@@ -94,7 +128,7 @@ export function enemyDefinition(tables, state, uuid, report = null) {
         rebornSource,
         fixedSpawn
     if (kind === 7) {
-        for (const [key, entry] of Object.entries(state.playableEnemies ?? {})) {
+        for (const [key, entry] of Object.entries(readDraftField(state, 'playableEnemies') ?? {})) {
             if (!key.startsWith(state.world.map_id + ':')) continue
             packId = entry.entities.find((e) => e.uuid === uuid)?.config_id
             if (packId) {
@@ -103,33 +137,19 @@ export function enemyDefinition(tables, state, uuid, report = null) {
             }
         }
     } else {
-        let groupId
+        let groupId, bindings
         // Task-spawned enemy containers use the configured createNpcId.
-        if (kind === 4)
-            for (const task of state.tasks ?? [])
-                for (const node of task.nodes) {
-                    for (const q of nodeConditions(cached.graphs.get(task.task_id).nodes.get(node.node_id))) {
-                        const base = q.__type_TaskConditionBaseData ?? {}
-                        for (const data of asList(
-                            base.__type_TaskCondEnemiesGroupData?.enemiesDatas ??
-                                base.__type_TaskCondFractalPetCatchData?.enemyData,
-                        ))
-                            if (data?.createNpcId === object && data.sceneId === state.world.map_id) {
-                                groupId = data.__type_TaskEnemiesOverrideData?.enemiesGroupId
-                                taskGroup = data
-                                taskConfig = cached.graphs.get(task.task_id).config
-                                taskSourceId = task.task_id
-                                taskSourceNode = node.node_id
-                            }
-                    }
-                }
-        if (!groupId && kind === 4) {
-            const configured = taskEnemyGroups(tables, state).find((group) => group.objectId === object)
+        if (kind === 4) {
+            bindings = publication?.bindings ?? taskBindings(tables, state, cached.graphs)
+            if (publication) publication.bindings = bindings
+            const node = bindings.direct.get(object)
+            const configured = node?.groupId ? node : bindings.controllers.find((group) => group.objectId === object)
             if (configured) {
                 groupId = configured.groupId
                 taskGroup = configured.data
                 taskConfig = configured.taskConfig
                 taskSourceId = configured.taskId
+                taskSourceNode = configured.node
             }
         }
         if (!groupId && kind === 3) {
@@ -146,7 +166,7 @@ export function enemyDefinition(tables, state, uuid, report = null) {
                 }
             if (row) {
                 worldRow = row
-                const record = state.worldObjects?.[state.world.map_id + ':' + object]
+                const record = worldView(state)?.[state.world.map_id + ':' + object]
                 const dynamic = record?.expand_data?.dynamic_obj
                 const spawner = cached.world.find('world_spawner', dynamic?.spawner_id || row.spawnerId)
                 if (spawner?.objectType === 50) {
@@ -217,7 +237,7 @@ export function enemyDefinition(tables, state, uuid, report = null) {
         }
         if (groupId) {
             if (kind === 4) {
-                const controller = taskEnemyGroups(tables, state).find(
+                const controller = bindings.controllers.find(
                     (entry) =>
                         entry.objectId === object &&
                         entry.groupId === groupId &&
@@ -359,6 +379,10 @@ export function enemyDefinition(tables, state, uuid, report = null) {
     }
     if (reusable && fixedSpawn)
         report.set(uuid, {
+            tables,
+            battle: state.combat,
+            epoch: state.combat?.runtimeEpoch,
+            objectKey,
             map,
             activations: state.combat?.enemyActivations,
             level: state.combat?.entities?.[uuid]?.level,

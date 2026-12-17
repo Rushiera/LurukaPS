@@ -1,15 +1,18 @@
+import { readDraftField } from './query-draft.js'
+import { trackedRows } from './dirty-rows.js'
 import { randomInt as defaultRandom } from 'node:crypto'
 import { ErrorCode } from './error-codes.js'
 import { ensure } from './handlers/common.js'
 import { worldCondition } from './handlers/world-objects.js'
 import { worldSearchVisible } from './world-search-visible.js'
 import { WorldObjectCatalog } from './world-objects.js'
+import { worldView, putWorld } from './world-object-draft.js'
 import { combatState } from './combat-state.js'
 import { publishCombatEnemyActivations } from './handlers/world-combat.js'
 import {
     activateCombatGroup,
     combatEnemyRoot,
-    combatEntityStates,
+    combatEntityView,
     clearCombatGroupRelations,
 } from './combat-enemy-lifecycle.js'
 
@@ -17,6 +20,7 @@ const object = (value) => value && typeof value === 'object' && !Array.isArray(v
 const uint = (value) => Number.isSafeInteger(value) && value >= 0 && value <= 0xffffffff
 const positive = (value) => uint(value) && value > 0
 const indices = new WeakMap(),
+    verified = new WeakMap(),
     definitions = new WeakMap(),
     rosters = new WeakMap(),
     warned = new Set()
@@ -160,7 +164,7 @@ export function inactiveRandomHabitatGroup(tables, state, id) {
     const objectId = Number(BigInt(id) & 0xffffffffn),
         row = mapRows(tables, runtime.map_id).find((row) => row.id === objectId)
     if (!row) return null
-    const record = state.worldObjects?.[`${runtime.map_id}:${objectId}`]
+    const record = worldView(state)?.[`${runtime.map_id}:${objectId}`]
     if (!record?.claims?.random_habitat || record.claims.random_habitat.scene_epoch !== runtime.scene_epoch) return null
     const selected = managedRandomHabitat(tables, row.expandId, record)
     if (!selected || selected.groupId) return null
@@ -202,20 +206,44 @@ function sameScope(scope, runtime, source) {
 function rootId(id) {
     return /^[1-9]\d*$/.test(String(id)) && BigInt(id) >> 56n === 3n ? combatEnemyRoot(id) : null
 }
-function locked(state, root, runtime, source) {
+// A refresh may retire a group and replace the lease directory midway.
+// Build each directory index once per identity, only for this pass.
+function groupRows() {
+    let last, groups
+    return (rows, root) => {
+        if (!rows) return []
+        if (last !== rows) {
+            last = rows
+            groups = new Map()
+            for (const id of Object.keys(rows)) {
+                const key = rootId(id)
+                if (!key) continue
+                if (!groups.has(key)) groups.set(key, [])
+                groups.get(key).push(id)
+            }
+        }
+        return groups.get(root) ?? []
+    }
+}
+function locked(state, root, runtime, source, leaseIds, sceneIds) {
     const battle = state.combat
     if (battle?.map_id !== state.world.map_id) return false
-    const leases = Object.entries(state.worldObjectAoi?.agents ?? {}).filter(
-        ([id, row]) => rootId(id) === root && sameScope(row.habitat_scope, runtime, source),
-    )
-    if (leases.length && leases.every(([, row]) => row.active === false)) return false
+    const agents = readDraftField(state, 'worldObjectAoi')?.agents
+    let released = false
+    for (const id of leaseIds(agents, root)) {
+        if (!sameScope(agents[id].habitat_scope, runtime, source)) continue
+        released = agents[id].active === false
+        if (!released) break
+    }
+    if (released) return false
     let worldSequence = 0
-    const states = combatEntityStates(battle)
-    for (const [id, row] of Object.entries(battle.monsterScenes ?? {})) {
-        if (rootId(id) !== root || !sameScope(row.habitat_scope, runtime, source)) continue
+    const scenes = readDraftField(battle, 'monsterScenes')
+    for (const id of sceneIds(scenes, root)) {
+        const row = scenes[id]
+        if (!sameScope(row.habitat_scope, runtime, source)) continue
         if ([0, 2].includes(row.scene)) worldSequence = Math.max(worldSequence, row.habitat_scope.sequence ?? 0)
-        const life = states[id]
-        const lease = state.worldObjectAoi?.agents?.[id]
+        const life = combatEntityView(battle, id)
+        const lease = agents?.[id]
         if (
             [1, 3].includes(row.scene) &&
             life?.hp !== 0 &&
@@ -238,7 +266,7 @@ export function randomHabitatActorScope(c, id, sequence = false) {
         runtime = c.state.worldHabitatRuntime
     if (!root || runtime?.map_id !== c.state.world.map_id) return undefined
     const objectId = Number(BigInt(id) & 0xffffffffn),
-        source = c.state.worldObjects?.[`${runtime.map_id}:${objectId}`]?.claims?.random_habitat
+        source = worldView(c.state)?.[`${runtime.map_id}:${objectId}`]?.claims?.random_habitat
     if (!source || source.scene_epoch !== runtime.scene_epoch) return undefined
     return {
         scene_epoch: runtime.scene_epoch,
@@ -325,20 +353,23 @@ export function refreshRandomHabitats(
         clearCombatGroupRelations(
             state,
             rows
-                .filter((row) => state.worldObjects?.[`${map}:${row.id}`]?.claims?.random_habitat)
+                .filter((row) => worldView(state)?.[`${map}:${row.id}`]?.claims?.random_habitat)
                 .map((row) => ((3n << 56n) | BigInt(row.id)).toString()),
         )
     const period = state.world.weather ?? 0
     valid(uint(period), 'Random habitat synchronized period is malformed')
     const updates = [],
+        leaseIds = groupRows(),
+        sceneIds = groupRows(),
         replacements = new Set(),
-        conditions = new Map(),
-        catalog = new WorldObjectCatalog(c.tables)
+        conditions = new Map()
+    let catalog
     for (const row of rows) {
         if (rebirthIds && !rebirthIds.has(row.id)) continue
         const rebuilding = rebirthIds?.has(row.id) === true
         const key = `${map}:${row.id}`,
-            record = state.worldObjects?.[key]
+            objects = worldView(state),
+            record = objects?.[key]
         if (record?.expand_data?.dynamic_obj) continue
         if (!rebuilding && !initialize && !record?.claims?.random_habitat && record?.active !== true) continue
         if (
@@ -370,9 +401,24 @@ export function refreshRandomHabitats(
             if (!conditions.has(model.common))
                 conditions.set(model.common, !model.common ? false : worldCondition(model.common, state, c.tables))
             const tag = conditions.get(model.common) && model.complete.length ? 'complete' : 'normal'
+            // A validated declaration already selects the right group for its
+            // period. Only a real transition needs lease or combat history.
+            const stable =
+                !rebuilding && old?.pool === tag && old.period === period && old.scene_epoch === runtime.scene_epoch
+            if (stable && verified.get(record) === model) continue
             const current = old ? managedRandomHabitat(c.tables, row.expandId, record) : null
+            if (stable && current) {
+                if (trackedRows(objects) && Object.isFrozen(record)) verified.set(record, model)
+                continue
+            }
             const root = ((3n << 56n) | BigInt(row.id)).toString()
-            if (current && !sceneReset && !rebuilding && locked(state, root, runtime, current.source)) continue
+            if (
+                current &&
+                !sceneReset &&
+                !rebuilding &&
+                locked(state, root, runtime, current.source, leaseIds, sceneIds)
+            )
+                continue
             const groups =
                 current && old.pool === tag && !rebuilding
                     ? current.group.random_groups
@@ -391,13 +437,6 @@ export function refreshRandomHabitats(
                 pool: tag,
             }
             valid(positive(source.generation), 'Random habitat generation is exhausted')
-            const stable =
-                current &&
-                !replacement &&
-                old.pool === tag &&
-                old.period === period &&
-                old.scene_epoch === runtime.scene_epoch
-            if (stable) continue
             const previousGroup = current?.group ?? {},
                 { monsters, ...retained } = previousGroup
             const group = {
@@ -418,7 +457,7 @@ export function refreshRandomHabitats(
             const next = {
                 ...record,
                 obj_id: row.id,
-                pos: record?.pos ?? catalog.object(map, row.id).pos,
+                pos: record?.pos ?? (catalog ??= new WorldObjectCatalog(c.tables)).object(map, row.id).pos,
                 active: rebuilding ? true : (record?.active ?? row.initStatus === 0),
                 complete: rebuilding ? false : (record?.complete ?? !!row.initialCompleteState),
                 time: rebuilding ? c.now : (record?.time ?? c.now),
@@ -437,8 +476,8 @@ export function refreshRandomHabitats(
         {
             const { next, root, roster, current, replacement, source, groupId } = prepared
             if (rebuilding) beforeRebirth?.(next.obj_id)
-            state.worldObjects ??= {}
-            state.worldObjects[key] = next
+            if (worldView(state) == null) state.worldObjects = {}
+            putWorld(state, key, next)
             const battle = combatState(state, c.now),
                 active = battle.enemyActivations?.[root]
             const activationPacks = roster.length ? roster : current?.roster

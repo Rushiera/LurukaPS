@@ -1,3 +1,5 @@
+import { readDraftField } from './query-draft.js'
+import { sealSceneRows } from './dirty-rows.js'
 import { ErrorCode } from './error-codes.js'
 import { ensure } from './handlers/common.js'
 
@@ -165,19 +167,38 @@ export function activateCombatGroup(
 
 // Identity-only presentation journal: it is not a death/HP ledger. A new
 // legitimate runtime can clear old client hp0 sync blocks for known fixed IDs.
-export function rememberCombatEnemyPresentation(state, id, packId) {
+export function rememberCombatEnemyPresentation(state, id, packId, batch) {
     const root = combatEnemyRoot(id),
         kind = root ? BigInt(root) >> 56n : 0n,
         battle = state.combat
     if (![3n, 4n].includes(kind) || !battle?.runtimeEpoch) return
-    const maps = state.combatEnemyPresentations ?? {},
-        actors = maps[battle.map_id] ?? {},
-        previous = actors[id]
+    const view = readDraftField(state, 'combatEnemyPresentations')
+    const previous = view?.[battle.map_id]?.[id]
     if (previous?.runtimeEpoch === battle.runtimeEpoch && previous.pack_id === packId) return
-    state.combatEnemyPresentations = {
-        ...maps,
-        [battle.map_id]: { ...actors, [id]: { runtimeEpoch: battle.runtimeEpoch, pack_id: packId } },
+    const entry = { runtimeEpoch: battle.runtimeEpoch, pack_id: packId }
+    if (batch) batch[id] = entry
+    else applyEnemyPresentations(state, { [id]: entry })
+}
+
+// A creation batch admits unique GUIDs within one runtime. Detach its map
+// once, without retaining a mutable buffer in the player or the row index.
+export function applyEnemyPresentations(state, changes) {
+    const ids = Object.keys(changes)
+    if (!ids.length) return
+    const view = readDraftField(state, 'combatEnemyPresentations')
+    const map = state.combat.map_id
+    // A pending mutable generation must detach before sharing any descendants.
+    const maps = Object.isFrozen(view) ? (view ?? {}) : state.combatEnemyPresentations
+    const actors = maps[map] ?? {}
+    // Spreading the map directory would open every historical region.
+    const descriptors = Object.getOwnPropertyDescriptors(maps)
+    descriptors[map] = {
+        value: sealSceneRows(actors, { ...actors, ...changes }, ids),
+        enumerable: true,
+        writable: true,
+        configurable: true,
     }
+    state.combatEnemyPresentations = Object.defineProperties({}, descriptors)
 }
 
 export function recordCombatEnemyDeath(state, id, entity) {
@@ -220,16 +241,37 @@ export function combatEnemyReportIsCurrent(state, id, eventTime) {
     return milliseconds(eventTime) >= milliseconds(activation.activatedAtMs)
 }
 
-export function combatEntityStates(battle) {
-    const result = { ...battle?.entities }
-    for (const [id, terminal] of Object.entries(battle?.enemyTerminals ?? {})) {
-        const activation = battle.enemyActivations?.[combatEnemyRoot(id)]
-        if (
-            activation?.generation === terminal.generation &&
-            activation.packIds[Number((BigInt(id) >> 32n) & 0xffffffn)] === terminal.pack_id &&
-            (!result[id] || result[id].pack_id === terminal.pack_id)
-        )
-            result[id] = { ...result[id], ...terminal }
+function terminalState(battle, id, entity, terminal) {
+    if (!terminal) return entity
+    const activation = readDraftField(battle, 'enemyActivations')?.[combatEnemyRoot(id)]
+    if (
+        activation?.generation === terminal.generation &&
+        activation.packIds[Number((BigInt(id) >> 32n) & 0xffffffn)] === terminal.pack_id &&
+        (!entity || entity.pack_id === terminal.pack_id)
+    )
+        return { ...entity, ...terminal }
+    return entity
+}
+
+// Read only. Resolve the current generation each time, including after an
+// activation or a terminal update earlier in the same request.
+export function combatEntityView(battle, id) {
+    if (!battle) return
+    return terminalState(
+        battle,
+        id,
+        readDraftField(battle, 'entities')?.[id],
+        readDraftField(battle, 'enemyTerminals')?.[id],
+    )
+}
+export function combatEntityStates(battle, { readOnly = false } = {}) {
+    // Scene publication only reads these rows. Do not open private editable
+    // dictionaries simply to reconstruct the already accepted life view.
+    const result = { ...(readOnly ? readDraftField(battle, 'entities') : battle?.entities) }
+    const terminals = readOnly ? readDraftField(battle, 'enemyTerminals') : battle?.enemyTerminals
+    for (const [id, terminal] of Object.entries(terminals ?? {})) {
+        const value = terminalState(battle, id, result[id], terminal)
+        if (value !== result[id]) result[id] = value
     }
     return result
 }

@@ -10,13 +10,23 @@ import { Store } from '../src/store.js'
 import { Game } from '../src/game.js'
 import { prepareNovicePack } from '../src/novice-pack.js'
 import { ErrorCode } from '../src/error-codes.js'
+// Controlled future-day fixture preserves the observed-login and reset tests.
+// The current hot table now offers all three IDs on day1; it is tested without
+// overrides in novice-pack-current.test.js, not restored to old runtime data.
+class MultiDayFixtureTables extends Tables {
+    get(name) {
+        const rows = super.get(name)
+        if (name !== 'mall_shop_giftpack_login') return rows
+        return (this.fixtureDays ??= rows.map((row, i) => ({ ...row, day: i + 1 })))
+    }
+}
 const cfg = configuration(),
-    tables = new Tables(cfg.tables),
+    tables = new MultiDayFixtureTables(cfg.tables),
     protocol = new Protocol(cfg.base)
-function fixture(file = ':memory:', initial = 1800000000) {
+function fixture(file = ':memory:', initial = 1800000000, options) {
     let now = initial,
         seq = 1
-    const store = new Store(file),
+    const store = new Store(file, options),
         session = {},
         game = new Game(protocol, store, tables, { clock: () => now, offlinePayments: true })
     const call = (name, data = {}, who = session) => {
@@ -215,6 +225,36 @@ test('18041 real reward/sync codec failures roll back inventory, entitlement dat
         f.close()
     }
 })
+test('v5 novice pack claims touch only the entitlement row and roll back with the award', () => {
+    const f = fixture(':memory:', 1800000000, { layoutVersion: 5 })
+    const db = f.store.db
+    try {
+        buy(f)
+        const before = f.state()
+        const pack = before.mall.novicePack
+        const row = db.prepare("SELECT order_id,login_days,claimed_ids FROM mall WHERE kind='mall.novicePack'")
+        assert.deepEqual(row.get(), {
+            order_id: pack.orderId,
+            login_days: JSON.stringify(pack.loginDays),
+            claimed_ids: '[]',
+        })
+        assert.equal(
+            db.prepare("SELECT json_type(extra,'$.novicePack') FROM mall WHERE kind='mall'").pluck().get(),
+            null,
+        )
+        db.exec(`CREATE TEMP TRIGGER no_order_rewrite BEFORE UPDATE ON mall WHEN OLD.kind IN ('mall','mall.localOrders') BEGIN SELECT RAISE(ABORT,'unrelated mall rewrite'); END;
+            CREATE TEMP TRIGGER fail_pack AFTER UPDATE OF claimed_ids ON mall BEGIN SELECT RAISE(ABORT,'pack failure'); END`)
+        assert.throws(() => claim(f, 1), /pack failure/)
+        assert.deepEqual(f.state(), before)
+        assert.equal(row.get().claimed_ids, '[]')
+        db.exec('DROP TRIGGER fail_pack')
+        claim(f, 1)
+        assert.equal(JSON.parse(row.get().claimed_ids).length, 1)
+        assert.deepEqual(claim(f, 1).find((p) => p.id === 18041).data.rewards, [])
+    } finally {
+        f.close()
+    }
+})
 test('18041 genuine SQLite restart preserves login days, paid receipt and claimed rewards', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lurukaps-novice-pack-')),
         file = path.join(dir, 'state.sqlite')
@@ -271,18 +311,18 @@ test('18041 a corrupt later reward cannot leave a first item granted or mark the
     }
 })
 
-test('18041 request day and already_fetched row ID use separate namespaces', () => {
+test('18041 request uses the reward ID while its day remains an eligibility threshold', () => {
     const row = tables.get('mall_shop_giftpack_login').find((r) => r.groupId === 101 && r.day === 1),
         original = row.id,
         f = fixture()
     try {
         row.id = 101
         buy(f)
-        claim(f, 1)
+        claim(f, 101)
         assert.deepEqual(bonus(f).already_fetched, [101])
-        assert.deepEqual(claim(f, 1).find((p) => p.id === 18041).data.rewards, [])
+        assert.deepEqual(claim(f, 101).find((p) => p.id === 18041).data.rewards, [])
         assert.throws(
-            () => claim(f, 101),
+            () => claim(f, 1),
             (e) => e.code === ErrorCode.InvalidArgument,
         )
     } finally {

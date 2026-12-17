@@ -7,6 +7,7 @@ import { fixture, tables } from './ecology-progress-fixture.js'
 import { Store } from '../src/store.js'
 import { ErrorCode } from '../src/error-codes.js'
 import { assertSyncBefore } from './exchange-sync-assertions.js'
+import timeoutPolicy from '../configs/ecology-timeout-policy.json' with { type: 'json' }
 function unchanged(f, fn, code) {
     const before = f.state()
     assert.throws(fn, (e) => e.code === code)
@@ -79,12 +80,14 @@ test('skipping stages or going past the reward checkpoint before completion does
 })
 
 test('timeout starts on an actual attempt, refresh recreates expired attempts and does not permanently lock the event', () => {
+    const previous = timeoutPolicy.enabled
+    timeoutPolicy.enabled = true
     const f = fixture()
     try {
         f.reset()
         f.setTime(f.now + 1000)
         f.step(996003, 1)
-        const template = tables.find('world_eep_template', 1001)
+        const template = tables.find('world_eep_template', f.state().ecology.events[996003].template_id)
         f.setTime(f.now + template.overtime)
         unchanged(f, () => f.step(996003, 2), ErrorCode.WorldInvalidEcology)
         const out = f.reset().filter((p) => p.id === 9190)
@@ -92,13 +95,18 @@ test('timeout starts on an actual attempt, refresh recreates expired attempts an
         assert(out.at(-1).data.event_data.some((e) => e.id === 996003 && e.step === 0))
         assert.equal(f.state().ecology.progress[996003].started_at, undefined)
         f.step(996003, 1)
-        assert.equal(f.state().ecology.events[996003].triggertimes, 2)
-        f.step(996003, 2)
-        f.step(996003, 2)
-        f.setTime(f.now + 1000)
+        const event = f.state().ecology.events[996003]
+        assert.equal(event.triggertimes, 2)
+        const { stepMax, overtime } = tables.find('world_eep_template', event.template_id)
+        for (let step = 2; step <= stepMax; step++) f.step(event.id, step)
+        assert.equal(f.state().ecology.progress[event.id].ready, false)
+        f.step(event.id, stepMax)
+        assert.equal(f.state().ecology.progress[event.id].ready, true)
+        f.setTime(f.now + Math.max(1000, overtime + 1))
         f.reset()
         assert.equal(f.state().ecology.progress[996003].ready, true)
     } finally {
+        timeoutPolicy.enabled = previous
         f.close()
     }
 })
